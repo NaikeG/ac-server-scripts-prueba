@@ -231,22 +231,15 @@ local function buildGrid()
             list[#list + 1] = { name = name, carName = carName, brand = brand, time = qt, idx = c.index, racePos = rp }
         end
     end
-    -- ¿Las posiciones de carrera ya reflejan la parrilla? (todas válidas y distintas)
-    local seen, valid = {}, #list > 0
-    for _, g in ipairs(list) do
-        if g.racePos < 1 or seen[g.racePos] then valid = false break end
-        seen[g.racePos] = true
-    end
-    if valid then
-        table.sort(list, function(a, b) return a.racePos < b.racePos end)
-    else
-        table.sort(list, function(a, b)
-            if a.time and b.time then return a.time < b.time end
-            if a.time then return true end
-            if b.time then return false end
-            return a.idx < b.idx
-        end)
-    end
+    -- Orden de la grilla: SIEMPRE por tiempo de clasificación (la pole es el más rápido).
+    -- racePosition antes de largar no es confiable, solo desempata a los que no tienen tiempo.
+    table.sort(list, function(a, b)
+        if a.time and b.time and a.time ~= b.time then return a.time < b.time end
+        if a.time and not b.time then return true end
+        if b.time and not a.time then return false end
+        if a.racePos ~= b.racePos and a.racePos > 0 and b.racePos > 0 then return a.racePos < b.racePos end
+        return a.idx < b.idx
+    end)
     for i, g in ipairs(list) do g.pos = i end
     return list
 end
@@ -409,14 +402,14 @@ end
 OVERVIEW_HOLD = 3.2    -- segundos finales con el circuito completo a la vista
 PULL_BACK = 2.2        -- segundos que tarda la cámara en alejarse hasta la vista cenital
 local OVERVIEW_FOV = 50
-local FLY_FOV = 60
+local FLY_FOV = 62
 
 local function lerpVec(a, b, s) return a + (b - a) * s end
 
 -- Cámara "de seguimiento" aérea: va detrás del punto, alta, mirando hacia delante
 local function flyCamPose(p)
-    local pos = trackPoint(p - 0.030) + vec3(0, 170, 0)
-    local target = trackPoint(p + 0.020)
+    local pos = trackPoint(p - 0.014) + vec3(0, 85, 0)
+    local target = trackPoint(p + 0.010)
     return pos, target
 end
 
@@ -445,9 +438,10 @@ local function updateCameraFly(t, dt)
         local tracePhase = math.max(3, intro.fly - OVERVIEW_HOLD - PULL_BACK)
         if drawT < tracePhase then
             -- A: seguimiento
-            local p = easeInOut(clamp01(drawT / tracePhase))
+            local lin = clamp01(drawT / tracePhase)
+            local p = lin * 0.75 + easeInOut(lin) * 0.25     -- velocidad casi constante, como un auto
             local pos, target = flyCamPose(p)
-            setCamera(pos, target, dt, 3)
+            setCamera(pos, target, dt, 6)
             intro.cam.fov = FLY_FOV
             intro.mapProgress = p
         else
@@ -650,7 +644,9 @@ end
 -- ===== Update principal =====
 local championshipActiveLogged = false
 
+local uptime, lastToggleAt = 0, -10
 function script.update(dt)
+    uptime = uptime + dt
     -- cola de envíos
     for i = #sendQueue, 1, -1 do
         local item = sendQueue[i]
@@ -752,30 +748,52 @@ local ACCENT = rgbm(0.86, 0.10, 0.10, 1)
 local WHITE = rgbm(1, 1, 1, 1)
 local GREY = rgbm(0.75, 0.75, 0.78, 1)
 
+-- Tipografía de carrera (estilo Turismo Carretera: condensada, negra, inclinada). Si falla, usa la fuente común.
+local RACE_FONT = "Bahnschrift;Weight=Bold;Style=Italic;Stretch=Condensed"
+local raceFontOk = true
+local function raceText(text, size, x, y, col, rightAlign)
+    if not raceFontOk then return false end
+    local okPush = pcall(function() ui.pushDWriteFont(RACE_FONT) end)
+    if not okPush then raceFontOk = false return false end
+    local ok = pcall(function()
+        local px = x
+        if rightAlign then px = x - ui.measureDWriteText(text, size).x end
+        ui.dwriteDrawText(text, size, vec2(px, y), col)
+    end)
+    pcall(function() ui.popDWriteFont() end)
+    if not ok then raceFontOk = false end
+    return ok
+end
+
 local function drawGridCard(x, y, w, h, g, alpha)
     ui.drawRectFilled(vec2(x, y), vec2(x + w, y + h), rgbm(0.04, 0.04, 0.05, 0.88 * alpha), 8)
     ui.drawRectFilled(vec2(x, y), vec2(x + 6, y + h), rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 3)
-    ui.pushFont(ui.Font.Huge)
     local posText = tostring(g.pos)
-    textAt(x + 20, y + (h - ui.measureText(posText).y) * 0.5, posText, rgbm(1, 1, 1, alpha))
-    ui.popFont()
+    if not raceText(posText, 64, x + 22, y + (h - 64) * 0.5 - 4, rgbm(1, 1, 1, alpha)) then
+        ui.pushFont(ui.Font.Huge)
+        textAt(x + 20, y + (h - ui.measureText(posText).y) * 0.5, posText, rgbm(1, 1, 1, alpha))
+        ui.popFont()
+    end
     local textX = x + 82
-    local rightW = 130
+    local rightW = 150
     ui.pushFont(ui.Font.Title)
     textAt(textX, y + 10, fitText(g.name, w - 82 - rightW - 10), rgbm(1, 1, 1, alpha))
-    local tm = formatTime(g.time)
-    local tw = ui.measureText(tm).x
-    textAt(x + w - tw - 14, y + 10, tm, rgbm(1, 0.82, 0.2, alpha))
     ui.popFont()
+    local tm = formatTime(g.time)
+    if not raceText(tm, 34, x + w - 16, y + 4, rgbm(1, 0.82, 0.2, alpha), true) then
+        ui.pushFont(ui.Font.Title)
+        textAt(x + w - ui.measureText(tm).x - 14, y + 10, tm, rgbm(1, 0.82, 0.2, alpha))
+        ui.popFont()
+    end
     if g.time and intro.fastest then
         local isFastest = (g.time <= intro.fastest)
         local gapText = isFastest and "POLE" or formatGap(g.time - intro.fastest)
-        local gw = ui.measureText(gapText).x
         local col = isFastest and rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha) or rgbm(0.82, 0.82, 0.86, alpha)
-        ui.pushFont(ui.Font.Title)
-        gw = ui.measureText(gapText).x
-        textAt(x + w - gw - 14, y + h - 34, gapText, col)
-        ui.popFont()
+        if not raceText(gapText, 26, x + w - 16, y + h - 40, col, true) then
+            ui.pushFont(ui.Font.Title)
+            textAt(x + w - ui.measureText(gapText).x - 14, y + h - 34, gapText, col)
+            ui.popFont()
+        end
     end
     local sub = string.upper(g.brand ~= "" and g.brand or "") ..
         ((g.carName ~= "" and g.brand ~= "") and ("  ·  " .. g.carName) or g.carName)
@@ -787,11 +805,15 @@ local function project(pt, w, h)
     local m = intro.mapCam
     if not m then return nil end
     local look = m.look
-    local right = vec3(look.z, 0, -look.x)
+    local right = vec3(look.z, 0, -look.x) * handedness
     local rl = right:length()
     if rl < 1e-4 then return nil end
     right = right / rl
-    local up = vec3(look.y * right.z - look.z * right.y, look.z * right.x - look.x * right.z, look.x * right.y - look.y * right.x)
+    -- "arriba" de la cámara: el arriba del mundo proyectado perpendicular a la mirada
+    local up = vec3(-look.x * look.y, 1 - look.y * look.y, -look.z * look.y)
+    local ul = up:length()
+    if ul < 1e-4 then return nil end
+    up = up / ul
     local v = pt - m.pos
     local z = v.x * look.x + v.y * look.y + v.z * look.z
     if z < 4 then return nil end
@@ -828,7 +850,7 @@ local function drawMapTrail(w, h, alpha)
     -- circuito completo, tenue, como guía
     for i = 2, n do
         local a, b = screenPts[i - 1], screenPts[i]
-        if a and b then segment(a, b, rgbm(1, 1, 1, 0.25 * alpha), 4) end
+        if a and b then segment(a, b, rgbm(1, 1, 1, 0.10 * alpha), 3) end
     end
     -- trazo ya recorrido en rojo
     local last = math.floor(upto) + 1
@@ -1101,10 +1123,14 @@ ac.onOnlineWelcome(function(message, config)
         function() return true end,
         nil,
         function()
+            -- anti-doble-click: algunos clientes disparan el callback dos veces y lo dejaban siempre ACTIVADA
+            if uptime - lastToggleAt < 1.0 then return end
+            lastToggleAt = uptime
             store.active = (store.active == 1) and 0 or 1
             ui_state.active = (store.active == 1)
             broadcastChampionship()
-            notify("Campeonato", store.active == 1 and "Intro ACTIVADA para esta fecha" or "Intro DESACTIVADA (fecha común)")
+            log("Intro de campeonato: " .. (store.active == 1 and "ACTIVADA" or "DESACTIVADA"))
+            notify("Campeonato", store.active == 1 and "✅ Intro ACTIVADA para esta fecha" or "⛔ Intro DESACTIVADA (fecha común)")
         end,
         adminFlag
     )
