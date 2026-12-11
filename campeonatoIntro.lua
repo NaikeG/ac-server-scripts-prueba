@@ -288,6 +288,7 @@ end
 
 local OVERVIEW_HOLD, PULL_BACK
 local INTRO_DURATION, INTRO_END_MARGIN = 40, 10
+local SUMMARY_PER_PAGE = 12     -- autos por página en el panel final de la grilla
 local samplePath, calibrateHandedness
 local function startIntro(remainingSeconds, isTest)
     if intro.running then return end
@@ -303,13 +304,16 @@ local function startIntro(remainingSeconds, isTest)
     intro.startRem = remainingSeconds
     intro.testT = 0
     intro.total = avail
-    intro.fly = math.max(10, avail * 0.25)
+    intro.fly = math.max(13, avail * 0.32)
     intro.gridList = buildGrid()
     local n = #intro.gridList
     local trans = 3.0                                  -- descenso desde el mapa hasta el primer auto
-    local gridMax = avail - intro.fly - avail * 0.15   -- como máximo, lo que deje una tabla de al menos ~15%
+    intro.standRows = parseStandings(store.standings)
+    local hasStand = #intro.standRows > 0              -- sin pilotos cargados no hay tabla de campeonato
+    local tableMin = hasStand and (avail * 0.15) or 0
+    local gridMax = avail - intro.fly - tableMin
     if n > 0 then
-        local summary = 4.5                            -- panel con la grilla completa al final
+        local summary = 4.5 * math.ceil(n / SUMMARY_PER_PAGE)   -- paneles con la grilla completa al final (uno por página)
         local slot = math.min(3.6, (gridMax - trans - summary) / n)
         intro.slot = math.max(0.6, slot)
         intro.trans = trans
@@ -318,12 +322,22 @@ local function startIntro(remainingSeconds, isTest)
     else
         intro.slot, intro.trans, intro.summary, intro.grid = 1, 1, 0, 4
     end
-    intro.stand = avail - intro.fly - intro.grid        -- lo que sobra va a la tabla del campeonato
+    if hasStand then
+        intro.stand = avail - intro.fly - intro.grid    -- lo que sobra va a la tabla del campeonato
+    else
+        intro.stand = 0
+        -- sin tabla: el tiempo que sobra lo toma el panel final de la grilla, y la intro dura igual
+        local spare = avail - intro.fly - intro.grid
+        if n > 0 and spare > 0 then
+            intro.summary = intro.summary + spare
+            intro.grid = intro.grid + spare
+        end
+        intro.total = intro.fly + intro.grid
+    end
     intro.fastest = nil
     for _, g in ipairs(intro.gridList) do
         if g.time and (not intro.fastest or g.time < intro.fastest) then intro.fastest = g.time end
     end
-    intro.standRows = parseStandings(store.standings)
     intro.pathOk = true
     intro.lastStage = 0
     intro.bFrom, intro.gFrom, intro.mapProgress = nil, nil, 0
@@ -426,14 +440,14 @@ end
 OVERVIEW_HOLD = 3.2    -- segundos finales con el circuito completo a la vista
 PULL_BACK = 2.2        -- segundos que tarda la cámara en alejarse hasta la vista cenital
 local OVERVIEW_FOV = 50
-local FLY_FOV = 62
+local FLY_FOV = 78
 
 local function lerpVec(a, b, s) return a + (b - a) * s end
 
--- Cámara "de seguimiento" aérea: va detrás del punto, alta, mirando hacia delante
+-- Cámara "del piloto": va sobre el asfalto, a la altura de un auto, mirando hacia adelante
 local function flyCamPose(p)
-    local pos = trackPoint(p - 0.014) + vec3(0, 85, 0)
-    local target = trackPoint(p + 0.010)
+    local pos = trackPoint(p) + vec3(0, 1.5, 0)
+    local target = trackPoint(p + 0.007) + vec3(0, 1.1, 0)
     return pos, target
 end
 
@@ -454,19 +468,31 @@ local function publishMapCam()
     }
 end
 
--- Etapa 1: vista aérea fija con todo el circuito; el punto recorre el trazado y deja la línea detrás
+-- Etapa 1: recorrido "manejando" por la pista, y al terminar la vuelta la cámara sube a la vista aérea del circuito completo
 local function updateCameraFly(t, dt)
     if not intro.path then return end
     local okAll, err = pcall(function()
         local drawT = t * intro.fly
-        local pos, target = overviewPose()
-        -- acercamiento lento y suave durante todo el plano
-        local zoom = 1.06 - 0.06 * easeInOut(clamp01(drawT / intro.fly))
-        local center = intro.path.center
-        pos = center + (pos - center) * zoom
-        setCamera(pos, target, dt, nil)
-        intro.cam.fov = OVERVIEW_FOV
-        intro.mapProgress = clamp01((drawT - 0.8) / math.max(1, intro.fly - 0.8 - OVERVIEW_HOLD))
+        local tracePhase = math.max(4, intro.fly - OVERVIEW_HOLD - PULL_BACK)
+        if drawT < tracePhase then
+            intro.driving = true
+            local lin = clamp01(drawT / tracePhase)
+            local p = lin * 0.8 + easeInOut(lin) * 0.2
+            local pos, target = flyCamPose(p)
+            setCamera(pos, target, dt, 14)
+            intro.cam.fov = FLY_FOV
+            intro.mapProgress = p
+        else
+            intro.driving = false
+            intro.mapProgress = 1
+            if not intro.bFrom then
+                intro.bFrom = { pos = intro.camPos:clone(), look = intro.camLook:clone(), fov = intro.cam.fov }
+            end
+            local pos, target = overviewPose()
+            local s = easeInOut(clamp01((drawT - tracePhase) / PULL_BACK))
+            setCamera(lerpVec(intro.bFrom.pos, pos, s), lerpVec(intro.bFrom.look, target, s), dt, nil)
+            intro.cam.fov = intro.bFrom.fov + (OVERVIEW_FOV - intro.bFrom.fov) * s
+        end
         publishMapCam()
     end)
     if not okAll then
@@ -818,21 +844,24 @@ local function raceText(text, size, x, y, col, rightAlign)
 end
 
 local function drawGridCard(x, y, w, h, g, alpha)
+    local sc = h / 104                                  -- la tarjeta se escala si hay muchos autos
+    local small = h < 88
     ui.drawRectFilled(vec2(x, y), vec2(x + w, y + h), rgbm(0.04, 0.04, 0.05, 0.88 * alpha), 8)
     ui.drawRectFilled(vec2(x, y), vec2(x + 6, y + h), rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 3)
     local posText = tostring(g.pos)
-    if not raceText(posText, 64, x + 22, y + (h - 64) * 0.5 - 4, rgbm(1, 1, 1, alpha)) then
+    local psize = 64 * sc
+    if not raceText(posText, psize, x + 22 * sc, y + (h - psize) * 0.5 - 4 * sc, rgbm(1, 1, 1, alpha)) then
         ui.pushFont(ui.Font.Huge)
         textAt(x + 20, y + (h - ui.measureText(posText).y) * 0.5, posText, rgbm(1, 1, 1, alpha))
         ui.popFont()
     end
-    local textX = x + 82
-    local rightW = 150
-    ui.pushFont(ui.Font.Title)
-    textAt(textX, y + 10, fitText(g.name, w - 82 - rightW - 10), rgbm(1, 1, 1, alpha))
+    local textX = x + 82 * sc
+    local rightW = 150 * sc
+    ui.pushFont(small and ui.Font.Main or ui.Font.Title)
+    textAt(textX, y + 10 * sc, fitText(g.name, w - 82 * sc - rightW - 10), rgbm(1, 1, 1, alpha))
     ui.popFont()
     local tm = formatTime(g.time)
-    if not raceText(tm, 34, x + w - 16, y + 4, rgbm(1, 0.82, 0.2, alpha), true) then
+    if not raceText(tm, 34 * sc, x + w - 16, y + 4 * sc, rgbm(1, 0.82, 0.2, alpha), true) then
         ui.pushFont(ui.Font.Title)
         textAt(x + w - ui.measureText(tm).x - 14, y + 10, tm, rgbm(1, 0.82, 0.2, alpha))
         ui.popFont()
@@ -841,7 +870,7 @@ local function drawGridCard(x, y, w, h, g, alpha)
         local isFastest = (g.time <= intro.fastest)
         local gapText = isFastest and "POLE" or formatGap(g.time - intro.fastest)
         local col = isFastest and rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha) or rgbm(0.82, 0.82, 0.86, alpha)
-        if not raceText(gapText, 26, x + w - 16, y + h - 40, col, true) then
+        if not raceText(gapText, 26 * sc, x + w - 16, y + h - 40 * sc, col, true) then
             ui.pushFont(ui.Font.Title)
             textAt(x + w - ui.measureText(gapText).x - 14, y + h - 34, gapText, col)
             ui.popFont()
@@ -849,7 +878,7 @@ local function drawGridCard(x, y, w, h, g, alpha)
     end
     local sub = string.upper(g.brand ~= "" and g.brand or "") ..
         ((g.carName ~= "" and g.brand ~= "") and ("  ·  " .. g.carName) or g.carName)
-    textAt(textX, y + h - 30, fitText(sub, w - 82 - 110), rgbm(0.75, 0.75, 0.78, alpha))
+    textAt(textX, y + h - 30 * sc, fitText(sub, w - 82 * sc - 110 * sc), rgbm(0.75, 0.75, 0.78, alpha))
 end
 
 -- Proyección propia (conocemos la cámara exacta que estamos poniendo)
@@ -971,62 +1000,47 @@ local function gridSide(g, ref)
     return -s
 end
 
--- Panel con la grilla completa (se muestra al final del recorrido auto por auto)
-local function drawGridSummary(w, h, tau, alpha)
-    local list = intro.gridList
-    local n = #list
-    local colCount = (n > 10) and 2 or 1
-    local perCol = math.ceil(n / colCount)
-    local rowH = math.min(46, (h * 0.62) / perCol - 6)
-    local gap = 6
-    local colW = math.min(560, w * (colCount == 2 and 0.40 or 0.46))
-    local totalW = colW * colCount + 24 * (colCount - 1)
-    local x0 = (w - totalW) * 0.5
-    local y0 = h * 0.20
-    local size = math.max(16, rowH * 0.62)
-    for i, g in ipairs(list) do
-        local col = math.floor((i - 1) / perCol)
-        local rowIdx = (i - 1) % perCol
-        local x = x0 + col * (colW + 24)
-        local y = y0 + rowIdx * (rowH + gap)
-        local a = alpha * clamp01(tau * 8 - rowIdx * 0.25)
-        local pole = (i == 1)
-        ui.drawRectFilled(vec2(x, y), vec2(x + colW, y + rowH), rgbm(0.04, 0.04, 0.05, 0.86 * a), 5)
-        ui.drawRectFilled(vec2(x, y), vec2(x + 5, y + rowH),
-            pole and rgbm(1, 0.82, 0.2, a) or rgbm(ACCENT.r, ACCENT.g, ACCENT.b, a), 3)
-        local posCol = pole and rgbm(1, 0.82, 0.2, a) or rgbm(1, 1, 1, a)
-        local tm = formatTime(g.time)
-        local gapText = ""
-        if g.time and intro.fastest then
-            gapText = (g.time <= intro.fastest) and "POLE" or formatGap(g.time - intro.fastest)
-        end
-        if not raceText(tostring(i), size, x + 16, y + (rowH - size) * 0.5 - 2, posCol) then
-            ui.pushFont(ui.Font.Title)
-            textAt(x + 16, y + (rowH - ui.measureText(tostring(i)).y) * 0.5, tostring(i), posCol)
-            ui.popFont()
-        end
-        local timeRight = x + colW - 14
-        local gapW = colW * 0.18
-        if gapText ~= "" then
-            local gcol = pole and rgbm(ACCENT.r, ACCENT.g, ACCENT.b, a) or rgbm(0.82, 0.82, 0.86, a)
-            if not raceText(gapText, size * 0.8, timeRight, y + (rowH - size * 0.8) * 0.5 - 2, gcol, true) then
-                ui.pushFont(ui.Font.Main)
-                textAt(timeRight - ui.measureText(gapText).x, y + (rowH - ui.measureText(gapText).y) * 0.5, gapText, gcol)
-                ui.popFont()
-            end
-        end
-        local tmRight = timeRight - gapW - 28
-        local tcol = rgbm(1, 0.82, 0.2, a)
-        local tmW = colW * 0.26
-        if not raceText(tm, size, tmRight, y + (rowH - size) * 0.5 - 2, tcol, true) then
-            ui.pushFont(ui.Font.Main)
-            textAt(tmRight - ui.measureText(tm).x, y + (rowH - ui.measureText(tm).y) * 0.5, tm, tcol)
-            ui.popFont()
-        end
+-- Panel con la grilla completa: dos columnas escalonadas como en la parrilla real
+-- (impares a la derecha, pares a la izquierda un poco más adelante; la pole abajo y los demás hacia arriba)
+local function drawGridSummary(w, h, tauAll, alpha)
+    local full = intro.gridList
+    local total = #full
+    if total == 0 then return end
+    local pages = math.ceil(total / SUMMARY_PER_PAGE)
+    local page = math.min(pages, math.floor(tauAll * pages) + 1)
+    local tau = tauAll * pages - (page - 1)               -- avance (0..1) dentro de la página
+    if page < pages then alpha = alpha * clamp01((1 - tau) / 0.12) end   -- sale antes de pasar a la siguiente
+    local first = (page - 1) * SUMMARY_PER_PAGE
+    local n = math.min(SUMMARY_PER_PAGE, total - first)
+    local rows = math.ceil(n / 2)
+    local stagger = 0.42
+    local areaTop, areaH = h * 0.19, h * 0.70
+    local step = math.min(areaH / (rows + stagger), 150)
+    local cardH = math.min(104, step * 0.88)
+    local cardW = math.min(500, w * 0.31)
+    local blockH = (rows - 1) * step + stagger * step + cardH
+    local topY = areaTop + (areaH - blockH) * 0.5
+    local yBase = topY + stagger * step + (rows - 1) * step       -- fila de la pole / de la página (abajo)
+    local gapX = math.min(60, w * 0.03)
+    local xLeft = w * 0.5 - cardW - gapX * 0.5
+    local xRight = w * 0.5 + gapX * 0.5
+    if pages > 1 then
         ui.pushFont(ui.Font.Main)
-        textAt(x + 62, y + (rowH - ui.measureText(g.name).y) * 0.5,
-            fitText(g.name, colW - 62 - tmW - gapW - 60), rgbm(1, 1, 1, a))
+        textCentered(w * 0.5, h * 0.155, string.format("%d / %d", page, pages), rgbm(0.8, 0.8, 0.82, alpha))
         ui.popFont()
+    end
+    for j = 1, n do
+        local g = full[first + j]
+        local row = math.ceil(j / 2)
+        local odd = (j % 2 == 1)
+        local x = odd and xRight or xLeft
+        local y = yBase - (row - 1) * step - (odd and 0 or stagger * step)
+        -- aparecen de a uno, del primero al último de la página
+        local a = alpha * clamp01(tau * (n * 0.5 + 2) * 0.55 - (j - 1) * 0.18)
+        if a > 0 then
+            local slide = (1 - clamp01(a / math.max(alpha, 0.001))) * 24
+            drawGridCard(x, y + slide, cardW, cardH, g, a)
+        end
     end
 end
 
@@ -1148,7 +1162,7 @@ function script.draw3D()
                 for k = -2, 2 do render.debugLine(a + lat * (k * width * 0.5), b + lat * (k * width * 0.5), red) end
             end
         end
-        if last >= 2 then
+        if last >= 2 and not intro.driving then
             local i0 = math.min(n - 1, last)
             local frac = upto - math.floor(upto)
             local head = pts[i0] + (pts[math.min(n, i0 + 1)] - pts[i0]) * frac + lift
