@@ -294,18 +294,20 @@ local function startIntro(remainingSeconds, isTest)
     intro.startRem = remainingSeconds
     intro.testT = 0
     intro.total = avail
-    intro.fly = math.max(OVERVIEW_HOLD + PULL_BACK + 3, avail * 0.22)
+    intro.fly = math.max(10, avail * 0.25)
     intro.gridList = buildGrid()
     local n = #intro.gridList
     local trans = 3.0                                  -- descenso desde el mapa hasta el primer auto
     local gridMax = avail - intro.fly - avail * 0.15   -- como máximo, lo que deje una tabla de al menos ~15%
     if n > 0 then
-        local slot = math.min(3.6, (gridMax - trans) / n)
+        local summary = 4.5                            -- panel con la grilla completa al final
+        local slot = math.min(3.6, (gridMax - trans - summary) / n)
         intro.slot = math.max(0.6, slot)
         intro.trans = trans
-        intro.grid = trans + n * intro.slot
+        intro.summary = summary
+        intro.grid = trans + n * intro.slot + summary
     else
-        intro.slot, intro.trans, intro.grid = 1, 1, 4
+        intro.slot, intro.trans, intro.summary, intro.grid = 1, 1, 0, 4
     end
     intro.stand = avail - intro.fly - intro.grid        -- lo que sobra va a la tabla del campeonato
     intro.fastest = nil
@@ -430,31 +432,19 @@ local function publishMapCam()
     }
 end
 
--- Etapa 1: el punto recorre el circuito (cámara siguiéndolo), la cámara se aleja y muestra el circuito entero
+-- Etapa 1: vista aérea fija con todo el circuito; el punto recorre el trazado y deja la línea detrás
 local function updateCameraFly(t, dt)
     if not intro.path then return end
     local okAll, err = pcall(function()
         local drawT = t * intro.fly
-        local tracePhase = math.max(3, intro.fly - OVERVIEW_HOLD - PULL_BACK)
-        if drawT < tracePhase then
-            -- A: seguimiento
-            local lin = clamp01(drawT / tracePhase)
-            local p = lin * 0.75 + easeInOut(lin) * 0.25     -- velocidad casi constante, como un auto
-            local pos, target = flyCamPose(p)
-            setCamera(pos, target, dt, 6)
-            intro.cam.fov = FLY_FOV
-            intro.mapProgress = p
-        else
-            intro.mapProgress = 1
-            if not intro.bFrom then
-                intro.bFrom = { pos = intro.camPos:clone(), look = intro.camLook:clone(), fov = intro.cam.fov }
-            end
-            local pos, target = overviewPose()
-            local s = easeInOut(clamp01((drawT - tracePhase) / PULL_BACK))
-            -- B (alejarse) y C (circuito completo): mezcla desde donde estaba hasta la vista cenital
-            setCamera(lerpVec(intro.bFrom.pos, pos, s), lerpVec(intro.bFrom.look, target, s), dt, nil)
-            intro.cam.fov = intro.bFrom.fov + (OVERVIEW_FOV - intro.bFrom.fov) * s
-        end
+        local pos, target = overviewPose()
+        -- acercamiento lento y suave durante todo el plano
+        local zoom = 1.06 - 0.06 * easeInOut(clamp01(drawT / intro.fly))
+        local center = intro.path.center
+        pos = center + (pos - center) * zoom
+        setCamera(pos, target, dt, nil)
+        intro.cam.fov = OVERVIEW_FOV
+        intro.mapProgress = clamp01((drawT - 0.8) / math.max(1, intro.fly - 0.8 - OVERVIEW_HOLD))
         publishMapCam()
     end)
     if not okAll then
@@ -534,11 +524,15 @@ local function currentCar(t)
     local ts = t * intro.grid
     local u = (ts - intro.trans) / intro.slot
     if n == 0 or u < 0 then return 0, 0 end
+    if u >= n then
+        -- panel final: tau = avance (0..1) dentro del panel
+        return n + 1, clamp01((ts - intro.trans - n * intro.slot) / math.max(0.1, intro.summary or 1))
+    end
     local k = math.floor(u) + 1
-    if k > n then k = n; u = n end
     return k, u - math.floor(u)
 end
 
+local gridAnchor
 local function updateCameraGrid(t, dt)
     local okAll, err = pcall(function()
         local fwd = gridForward()
@@ -568,6 +562,16 @@ local function updateCameraGrid(t, dt)
                 return
             end
             pos, target, fov = p1, t1, 40
+        elseif k > #intro.gridList then
+            -- panel final: la cámara se abre a un plano general de la parrilla
+            local pL, tL = carPose(#intro.gridList, fwd)
+            local center = gridAnchor()
+            if not (pL and center) then return end
+            local pW = center + fwd * 16 + vec3(0, 4.2, 0)
+            local tW = center - fwd * 2 + vec3(0, 0.8, 0)
+            local s2 = easeInOut(clamp01(tau / 0.35))
+            pos, target = lerpVec(pL, pW, s2), lerpVec(tL, tW, s2)
+            fov = 40 + 8 * s2
         else
             -- mantiene el plano sobre el auto k y pasa al siguiente en el último tramo de su turno
             local pA, tA = carPose(k, fwd)
@@ -594,7 +598,7 @@ local function updateCameraGrid(t, dt)
     end
 end
 
-local function gridAnchor()
+gridAnchor = function()
     local g1 = intro.gridList[1]
     if not g1 then return nil end
     local sum, n = vec3(0, 0, 0), 0
@@ -889,8 +893,6 @@ local function drawStageFly(w, h, t, alpha)
     textCentered(w * 0.5, y0 + 14, fitText(title, boxW - 40), rgbm(1, 1, 1, alpha))
     ui.popFont()
 
-    drawMapTrail(w, h, 1)
-
     ui.pushFont(ui.Font.Title)
     local pulse = 0.65 + 0.35 * math.sin(sim.currentSessionTime / 220)
     textCentered(w * 0.5, h * 0.82, "SENTIDO DE CARRERA", rgbm(1, 1, 1, alpha * pulse))
@@ -909,6 +911,65 @@ local function gridSide(g, ref)
     return okc and lat or 0
 end
 
+-- Panel con la grilla completa (se muestra al final del recorrido auto por auto)
+local function drawGridSummary(w, h, tau, alpha)
+    local list = intro.gridList
+    local n = #list
+    local colCount = (n > 10) and 2 or 1
+    local perCol = math.ceil(n / colCount)
+    local rowH = math.min(46, (h * 0.62) / perCol - 6)
+    local gap = 6
+    local colW = math.min(560, w * (colCount == 2 and 0.40 or 0.46))
+    local totalW = colW * colCount + 24 * (colCount - 1)
+    local x0 = (w - totalW) * 0.5
+    local y0 = h * 0.20
+    local size = math.max(16, rowH * 0.62)
+    for i, g in ipairs(list) do
+        local col = math.floor((i - 1) / perCol)
+        local rowIdx = (i - 1) % perCol
+        local x = x0 + col * (colW + 24)
+        local y = y0 + rowIdx * (rowH + gap)
+        local a = alpha * clamp01(tau * 8 - rowIdx * 0.25)
+        local pole = (i == 1)
+        ui.drawRectFilled(vec2(x, y), vec2(x + colW, y + rowH), rgbm(0.04, 0.04, 0.05, 0.86 * a), 5)
+        ui.drawRectFilled(vec2(x, y), vec2(x + 5, y + rowH),
+            pole and rgbm(1, 0.82, 0.2, a) or rgbm(ACCENT.r, ACCENT.g, ACCENT.b, a), 3)
+        local posCol = pole and rgbm(1, 0.82, 0.2, a) or rgbm(1, 1, 1, a)
+        local tm = formatTime(g.time)
+        local gapText = ""
+        if g.time and intro.fastest then
+            gapText = (g.time <= intro.fastest) and "POLE" or formatGap(g.time - intro.fastest)
+        end
+        if not raceText(tostring(i), size, x + 16, y + (rowH - size) * 0.5 - 2, posCol) then
+            ui.pushFont(ui.Font.Title)
+            textAt(x + 16, y + (rowH - ui.measureText(tostring(i)).y) * 0.5, tostring(i), posCol)
+            ui.popFont()
+        end
+        local timeRight = x + colW - 14
+        local gapW = colW * 0.18
+        if gapText ~= "" then
+            local gcol = pole and rgbm(ACCENT.r, ACCENT.g, ACCENT.b, a) or rgbm(0.82, 0.82, 0.86, a)
+            if not raceText(gapText, size * 0.8, timeRight, y + (rowH - size * 0.8) * 0.5 - 2, gcol, true) then
+                ui.pushFont(ui.Font.Main)
+                textAt(timeRight - ui.measureText(gapText).x, y + (rowH - ui.measureText(gapText).y) * 0.5, gapText, gcol)
+                ui.popFont()
+            end
+        end
+        local tmRight = timeRight - gapW - 28
+        local tcol = rgbm(1, 0.82, 0.2, a)
+        local tmW = colW * 0.26
+        if not raceText(tm, size, tmRight, y + (rowH - size) * 0.5 - 2, tcol, true) then
+            ui.pushFont(ui.Font.Main)
+            textAt(tmRight - ui.measureText(tm).x, y + (rowH - ui.measureText(tm).y) * 0.5, tm, tcol)
+            ui.popFont()
+        end
+        ui.pushFont(ui.Font.Main)
+        textAt(x + 62, y + (rowH - ui.measureText(g.name).y) * 0.5,
+            fitText(g.name, colW - 62 - tmW - gapW - 60), rgbm(1, 1, 1, a))
+        ui.popFont()
+    end
+end
+
 local function drawStageGrid(w, h, t, alpha)
     local list = intro.gridList
     ui.pushFont(ui.Font.Huge)
@@ -922,6 +983,10 @@ local function drawStageGrid(w, h, t, alpha)
     end
     local k, tau = currentCar(t)
     if k == 0 then return end
+    if k > #list then
+        drawGridSummary(w, h, tau, alpha)
+        return
+    end
     local g = list[k]
     -- la tarjeta entra y sale en cada auto
     local cardAlpha = alpha * clamp01(math.min(tau / 0.12, (1 - tau) / 0.12))
@@ -973,15 +1038,70 @@ local function drawStageStand(w, h, t, alpha)
         ui.drawRectFilled(vec2(x, y), vec2(x + colW, y + rowH), rgbm(0.04, 0.04, 0.05, 0.86 * a), 5)
         ui.drawRectFilled(vec2(x, y), vec2(x + 5, y + rowH),
             leader and rgbm(1, 0.82, 0.2, a) or rgbm(ACCENT.r, ACCENT.g, ACCENT.b, a), 3)
-        ui.pushFont(ui.Font.Title)
-        local posText = tostring(i)
-        textAt(x + 16, y + (rowH - ui.measureText(posText).y) * 0.5, posText,
-            leader and rgbm(1, 0.82, 0.2, a) or rgbm(1, 1, 1, a))
+        local size = 30
+        local yTxt = y + (rowH - size) * 0.5 - 2
+        local posCol = leader and rgbm(1, 0.82, 0.2, a) or rgbm(1, 1, 1, a)
         local pts = tostring(r.pts)
-        local ptsW = ui.measureText(pts).x
-        textAt(x + colW - ptsW - 14, y + (rowH - ui.measureText(pts).y) * 0.5, pts, rgbm(1, 0.82, 0.2, a))
-        textAt(x + 62, y + (rowH - ui.measureText(r.name).y) * 0.5, fitText(r.name, colW - 62 - ptsW - 40), rgbm(1, 1, 1, a))
-        ui.popFont()
+        local ok1 = raceText(tostring(i), size, x + 16, yTxt, posCol)
+        local ok2 = ok1 and raceText(pts, size, x + colW - 16, yTxt, rgbm(1, 0.82, 0.2, a), true)
+        if ok1 and ok2 then
+            ui.pushFont(ui.Font.Title)
+            local ptsW = ui.measureText(pts).x
+            textAt(x + 62, y + (rowH - ui.measureText(r.name).y) * 0.5, fitText(r.name, colW - 62 - ptsW - 40), rgbm(1, 1, 1, a))
+            ui.popFont()
+        else
+            ui.pushFont(ui.Font.Title)
+            textAt(x + 16, y + (rowH - ui.measureText(tostring(i)).y) * 0.5, tostring(i), posCol)
+            local ptsW = ui.measureText(pts).x
+            textAt(x + colW - ptsW - 14, y + (rowH - ui.measureText(pts).y) * 0.5, pts, rgbm(1, 0.82, 0.2, a))
+            textAt(x + 62, y + (rowH - ui.measureText(r.name).y) * 0.5, fitText(r.name, colW - 62 - ptsW - 40), rgbm(1, 1, 1, a))
+            ui.popFont()
+        end
+    end
+end
+
+-- ===== Trazo del recorrido en 3D (queda alineado con el circuito real) =====
+local trail3dOk = true
+function script.draw3D()
+    if not (trail3dOk and intro.running and intro.path and intro.mapCam) then return end
+    local e = elapsed()
+    local stage = stageAt(e)
+    if stage == 3 or stage == 4 then return end
+    if stage == 2 and (e - intro.fly) > intro.trans then return end
+    local ok, err = pcall(function()
+        local pts = intro.path.pts
+        local n = #pts
+        local progress = intro.mapProgress or 0
+        local upto = progress * (n - 1)
+        local last = math.min(n, math.floor(upto) + 1)
+        local dist = (intro.mapCam.pos - intro.path.center):length()
+        local width = math.max(2, dist * 0.0035)
+        local lift = vec3(0, 3, 0)
+        -- circuito completo, tenue
+        local ghost = rgbm(1, 1, 1, 0.35)
+        for i = 3, n, 2 do render.debugLine(pts[i - 2] + lift, pts[i] + lift, ghost) end
+        -- trazo recorrido, rojo, grueso (líneas paralelas)
+        local red = rgbm(ACCENT.r, ACCENT.g, ACCENT.b, 1)
+        for i = 2, last do
+            local a, b = pts[i - 1] + lift, pts[i] + lift
+            local d = b - a
+            local lat = vec3(d.z, 0, -d.x)
+            local ll = lat:length()
+            if ll > 1e-4 then
+                lat = lat / ll
+                for k = -2, 2 do render.debugLine(a + lat * (k * width * 0.5), b + lat * (k * width * 0.5), red) end
+            end
+        end
+        -- cabeza: punto blanco
+        local i0 = math.min(n - 1, last)
+        local frac = upto - math.floor(upto)
+        local head = pts[i0] + (pts[math.min(n, i0 + 1)] - pts[i0]) * frac + lift
+        render.debugSphere(head, width * 2.6, rgbm(1, 1, 1, 1))
+        render.debugSphere(pts[1] + lift, width * 1.6, rgbm(1, 1, 1, 1))
+    end)
+    if not ok then
+        trail3dOk = false
+        log("No se pudo dibujar el trazo 3D (" .. tostring(err) .. ")")
     end
 end
 
@@ -1012,9 +1132,6 @@ function script.drawUI()
             -- grilla: el trazo del mapa se desvanece mientras la cámara desciende; las tarjetas entran después
             alpha = clamp01(math.min((sinceStart - 1.4) / 0.8, untilEnd / 0.8))
             black = 1 - clamp01(untilEnd / 0.8)
-            if sinceStart < 1.8 and intro.path and intro.mapCam then
-                drawMapTrail(w, h, 1 - clamp01(sinceStart / 1.8))
-            end
         else
             alpha = clamp01(math.min(sinceStart / 0.8, untilEnd / 0.8))
             black = 1 - alpha
