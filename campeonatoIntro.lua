@@ -328,6 +328,7 @@ local function startIntro(remainingSeconds, isTest)
     intro.lastStage = 0
     intro.bFrom, intro.gFrom, intro.mapProgress = nil, nil, 0
     intro.path, intro.mapCam, intro.gridRight, intro.gridRef = nil, nil, nil, nil
+    intro.latSign = {}
     intro.done = true
     calibrateHandedness()
     local okPath, errPath = pcall(samplePath)
@@ -525,6 +526,20 @@ local function gridPages()
     return rowsTotal, math.max(1, math.ceil(rowsTotal / PER_PAGE))
 end
 
+-- Lado (+1 derecha / -1 izquierda, mirando en el sentido de marcha) en que está un auto dentro de la parrilla.
+-- Se calcula una vez y se guarda: con un auto solo (o el último de una fila impar) la diferencia con el
+-- centro de la fila es ruido y el signo parpadeaba de un cuadro a otro.
+local function carSide(g, c, ref, carRight)
+    intro.latSign = intro.latSign or {}
+    local cached = intro.latSign[g.idx]
+    if cached then return cached end
+    local lat = (c.position.x - ref.x) * carRight.x + (c.position.z - ref.z) * carRight.z
+    local sgn
+    if math.abs(lat) >= 0.6 then sgn = (lat >= 0) and 1 or -1 else sgn = 1 end
+    intro.latSign[g.idx] = sgn
+    return sgn
+end
+
 -- Pose de cámara para un auto: de frente, un poco hacia afuera de la parrilla, baja
 local function carPose(k, fwd)
     local g = intro.gridList[k]
@@ -532,8 +547,7 @@ local function carPose(k, fwd)
     if not c then return nil end
     local carRight = vec3(fwd.z, 0, -fwd.x) * handedness            -- derecha del sentido de marcha
     local ref = intro.gridRef or c.position
-    local lat = (c.position.x - ref.x) * carRight.x + (c.position.z - ref.z) * carRight.z
-    local outward = (lat >= 0) and 1 or -1
+    local outward = carSide(g, c, ref, carRight)
     local pos = c.position + fwd * 7.2 + carRight * (3.3 * outward) + vec3(0, 1.25, 0)
     local target = c.position + vec3(0, 0.55, 0) - fwd * 0.4
     return pos, target
@@ -877,43 +891,57 @@ local function segment(a, b, color, thick)
 end
 
 -- Trazo del circuito: contorno tenue, trazo rojo recorrido y punto blanco en la cabeza
+-- Mapa 2D propio: el circuito visto desde arriba (x derecha, z arriba), independiente de la cámara 3D
 local function drawMapTrail(w, h, alpha)
-    if not (intro.path and intro.mapCam) then return end
+    if not intro.path then return end
     local pts = intro.path.pts
     local n = #pts
+    if n < 2 then return end
+    local P = intro.path
+    if not P.bounds then
+        local x0, x1, z0, z1 = 1e12, -1e12, 1e12, -1e12
+        for _, q in ipairs(pts) do
+            if q.x < x0 then x0 = q.x end
+            if q.x > x1 then x1 = q.x end
+            if q.z < z0 then z0 = q.z end
+            if q.z > z1 then z1 = q.z end
+        end
+        P.bounds = { x0, x1, z0, z1 }
+    end
+    local x0, x1, z0, z1 = P.bounds[1], P.bounds[2], P.bounds[3], P.bounds[4]
+    local areaW, areaH = w * 0.72, h * 0.58
+    local scale = math.min(areaW / math.max(1, x1 - x0), areaH / math.max(1, z1 - z0))
+    local cx, cy = w * 0.5, h * 0.54
+    local mx, mz = (x0 + x1) * 0.5, (z0 + z1) * 0.5
+    local sp = {}
+    for i = 1, n do
+        sp[i] = vec2(cx + (pts[i].x - mx) * scale, cy - (pts[i].z - mz) * scale)
+    end
     local progress = intro.mapProgress or 0
     local upto = progress * (n - 1)
-    local screenPts = {}
-    for i = 1, n do screenPts[i] = project(pts[i], w, h) end
-    -- circuito completo, tenue, como guía
-    for i = 2, n do
-        local a, b = screenPts[i - 1], screenPts[i]
-        if a and b then segment(a, b, rgbm(1, 1, 1, 0.10 * alpha), 3) end
-    end
-    -- trazo ya recorrido en rojo
-    local last = math.floor(upto) + 1
-    for i = 2, math.min(n, last) do
-        local a, b = screenPts[i - 1], screenPts[i]
-        if a and b then segment(a, b, rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 7) end
-    end
-    -- cabeza: punto blanco con halo
-    local i0 = math.min(n - 1, math.floor(upto) + 1)
+    local last = math.min(n, math.floor(upto) + 1)
+    -- trazado completo, tenue
+    for i = 2, n do segment(sp[i - 1], sp[i], rgbm(1, 1, 1, 0.22 * alpha), 6) end
+    -- recorrido: halo + línea roja
+    for i = 2, last do segment(sp[i - 1], sp[i], rgbm(ACCENT.r, ACCENT.g, ACCENT.b, 0.30 * alpha), 14) end
+    for i = 2, last do segment(sp[i - 1], sp[i], rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 6) end
+    -- cabeza
+    local i0 = math.min(n - 1, last)
     local frac = upto - math.floor(upto)
-    local a, b = screenPts[i0], screenPts[math.min(n, i0 + 1)]
+    local a0, b0 = sp[i0], sp[math.min(n, i0 + 1)]
+    local head = vec2(a0.x + (b0.x - a0.x) * frac, a0.y + (b0.y - a0.y) * frac)
     local done = progress >= 0.999
-    if a and b then
-        local head = vec2(a.x + (b.x - a.x) * frac, a.y + (b.y - a.y) * frac)
-        if last > 1 then segment(a, head, rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 7) end
-        local pulse = 0.75 + 0.25 * math.sin(sim.currentSessionTime / 120)
-        ui.drawCircleFilled(head, done and 9 or 16 * pulse, rgbm(1, 0.25, 0.2, 0.35 * alpha), 20)
-        ui.drawCircleFilled(head, done and 6 or 8, rgbm(1, 1, 1, alpha), 16)
-    end
+    local pulse = 0.75 + 0.25 * math.sin(sim.currentSessionTime / 120)
+    ui.drawCircleFilled(head, done and 11 or 20 * pulse, rgbm(1, 0.25, 0.2, 0.35 * alpha), 24)
+    ui.drawCircleFilled(head, done and 7 or 9, rgbm(1, 1, 1, alpha), 18)
     -- línea de meta
-    local s0 = screenPts[1]
-    if s0 then ui.drawCircleFilled(s0, 6, rgbm(1, 1, 1, alpha), 12) end
+    ui.drawCircleFilled(sp[1], 7, rgbm(1, 1, 1, alpha), 14)
 end
 
 local function drawStageFly(w, h, t, alpha)
+    ui.drawRectFilled(vec2(0, 0), vec2(w, h), rgbm(0.02, 0.025, 0.035, 0.93 * alpha))
+    drawMapTrail(w, h, alpha)
+
     -- título editable
     ui.pushFont(ui.Font.Huge)
     local title = string.upper(trim(store.title))
@@ -934,15 +962,10 @@ local function drawStageFly(w, h, t, alpha)
 end
 
 local function gridSide(g, ref)
-    -- true si el auto se ve del lado derecho de la pantalla
-    local okc, lat = pcall(function()
-        local c = ac.getCar(g.idx)
-        local r = intro.gridRight
-        if not (c and r and ref) then return 0 end
-        local d = c.position - ref
-        return d.x * r.x + d.y * r.y + d.z * r.z
-    end)
-    return okc and lat or 0
+    -- >= 0 si el auto se ve del lado derecho de la pantalla (la cámara mira hacia atrás: es el opuesto al lado de marcha)
+    local s = intro.latSign and intro.latSign[g.idx]
+    if not s then return 1 end
+    return -s
 end
 
 -- Panel con la grilla completa (se muestra al final del recorrido auto por auto)
@@ -1091,51 +1114,6 @@ local function drawStageStand(w, h, t, alpha)
             textAt(x + 62, y + (rowH - ui.measureText(r.name).y) * 0.5, fitText(r.name, colW - 62 - ptsW - 40), rgbm(1, 1, 1, a))
             ui.popFont()
         end
-    end
-end
-
--- ===== Trazo del recorrido en 3D (queda alineado con el circuito real) =====
-local trail3dOk = true
-function script.draw3D()
-    if not (trail3dOk and intro.running and intro.path and intro.mapCam) then return end
-    local e = elapsed()
-    local stage = stageAt(e)
-    if stage == 3 or stage == 4 then return end
-    if stage == 2 and (e - intro.fly) > intro.trans then return end
-    local ok, err = pcall(function()
-        local pts = intro.path.pts
-        local n = #pts
-        local progress = intro.mapProgress or 0
-        local upto = progress * (n - 1)
-        local last = math.min(n, math.floor(upto) + 1)
-        local dist = (intro.mapCam.pos - intro.path.center):length()
-        local width = math.max(2, dist * 0.0035)
-        local lift = vec3(0, 3, 0)
-        -- circuito completo, tenue
-        local ghost = rgbm(1, 1, 1, 0.35)
-        for i = 3, n, 2 do render.debugLine(pts[i - 2] + lift, pts[i] + lift, ghost) end
-        -- trazo recorrido, rojo, grueso (líneas paralelas)
-        local red = rgbm(ACCENT.r, ACCENT.g, ACCENT.b, 1)
-        for i = 2, last do
-            local a, b = pts[i - 1] + lift, pts[i] + lift
-            local d = b - a
-            local lat = vec3(d.z, 0, -d.x)
-            local ll = lat:length()
-            if ll > 1e-4 then
-                lat = lat / ll
-                for k = -2, 2 do render.debugLine(a + lat * (k * width * 0.5), b + lat * (k * width * 0.5), red) end
-            end
-        end
-        -- cabeza: punto blanco
-        local i0 = math.min(n - 1, last)
-        local frac = upto - math.floor(upto)
-        local head = pts[i0] + (pts[math.min(n, i0 + 1)] - pts[i0]) * frac + lift
-        render.debugSphere(head, width * 2.6, rgbm(1, 1, 1, 1))
-        render.debugSphere(pts[1] + lift, width * 1.6, rgbm(1, 1, 1, 1))
-    end)
-    if not ok then
-        trail3dOk = false
-        log("No se pudo dibujar el trazo 3D (" .. tostring(err) .. ")")
     end
 end
 
