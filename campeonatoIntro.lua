@@ -1322,33 +1322,7 @@ ac.onOnlineWelcome(function(message, config)
         adminFlag
     )
 
-    -- Botón simple: reenviar título y tabla a todos
-    ui.registerOnlineExtra(
-        ui.Icons.Flag,
-        "🏆 Campeonato: reenviar tabla",
-        function() return true end,
-        nil,
-        function()
-            broadcastChampionship()
-            notify("Campeonato", "Título y tabla reenviados")
-        end,
-        adminFlag
-    )
-
-    -- Botón simple: probar la intro con todos los pilotos conectados
-    ui.registerOnlineExtra(
-        ui.Icons.Flag,
-        "🏆 Campeonato: probar intro con todos",
-        function() return true end,
-        nil,
-        function()
-            testIntroForAll()
-            notify("Campeonato", "Prueba de intro para todos en 3 segundos")
-        end,
-        adminFlag
-    )
-
-    -- Panel de edición (ventana) -- si esta versión de CSP no lo admite, quedan los botones de arriba
+    -- Panel de edición (ventana) -- si esta versión de CSP no lo admite, queda solo el botón de activar/desactivar
     local okReg, errReg = pcall(function()
         ui.registerOnlineExtra(
             ui.Icons.Flag,
