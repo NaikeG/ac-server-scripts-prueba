@@ -945,9 +945,6 @@ local function drawMapTrail(w, h, alpha)
 end
 
 local function drawStageFly(w, h, t, alpha)
-    ui.drawRectFilled(vec2(0, 0), vec2(w, h), rgbm(0.02, 0.025, 0.035, 0.93 * alpha))
-    drawMapTrail(w, h, alpha)
-
     -- título editable
     ui.pushFont(ui.Font.Huge)
     local title = string.upper(trim(store.title))
@@ -1120,6 +1117,47 @@ local function drawStageStand(w, h, t, alpha)
             textAt(x + 62, y + (rowH - ui.measureText(r.name).y) * 0.5, fitText(r.name, colW - 62 - ptsW - 40), rgbm(1, 1, 1, a))
             ui.popFont()
         end
+    end
+end
+
+-- ===== Trazo del recorrido en 3D, sobre el circuito real (sin dibujo previo: se va formando y queda al final) =====
+local trail3dOk = true
+function script.draw3D()
+    if not (trail3dOk and intro.running and intro.path and intro.mapCam) then return end
+    local e = elapsed()
+    local stage = stageAt(e)
+    if stage == 3 or stage == 4 then return end
+    if stage == 2 and (e - intro.fly) > intro.trans then return end
+    local ok, err = pcall(function()
+        local pts = intro.path.pts
+        local n = #pts
+        local progress = intro.mapProgress or 0
+        local upto = progress * (n - 1)
+        local last = math.min(n, math.floor(upto) + 1)
+        local dist = (intro.mapCam.pos - intro.path.center):length()
+        local width = math.max(2, dist * 0.0035)
+        local lift = vec3(0, 3, 0)
+        local red = rgbm(ACCENT.r, ACCENT.g, ACCENT.b, 1)
+        for i = 2, last do
+            local a, b = pts[i - 1] + lift, pts[i] + lift
+            local d = b - a
+            local lat = vec3(d.z, 0, -d.x)
+            local ll = lat:length()
+            if ll > 1e-4 then
+                lat = lat / ll
+                for k = -2, 2 do render.debugLine(a + lat * (k * width * 0.5), b + lat * (k * width * 0.5), red) end
+            end
+        end
+        if last >= 2 then
+            local i0 = math.min(n - 1, last)
+            local frac = upto - math.floor(upto)
+            local head = pts[i0] + (pts[math.min(n, i0 + 1)] - pts[i0]) * frac + lift
+            render.debugSphere(head, width * 2.6, rgbm(1, 1, 1, 1))
+        end
+    end)
+    if not ok then
+        trail3dOk = false
+        log("No se pudo dibujar el trazo 3D (" .. tostring(err) .. ")")
     end
 end
 
