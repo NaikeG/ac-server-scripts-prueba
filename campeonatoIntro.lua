@@ -53,6 +53,15 @@ local function formatTime(ms)
     return string.format("%d:%02d.%03d", m, s, r)
 end
 
+local function formatGap(ms)
+    if not ms or ms <= 0 then return "+0.000" end
+    local total = math.floor(ms + 0.5)
+    if total >= 60000 then
+        return string.format("+%d:%02d.%03d", math.floor(total / 60000), math.floor((total % 60000) / 1000), total % 1000)
+    end
+    return string.format("+%d.%03d", math.floor(total / 1000), total % 1000)
+end
+
 local function easeInOut(t)
     if t <= 0 then return 0 elseif t >= 1 then return 1 end
     return t * t * (3 - 2 * t)
@@ -152,6 +161,15 @@ local introCancelEvent = ac.OnlineEvent({
     log("Intro " .. (message.cancel and "cancelada" or "rehabilitada") .. " por " .. sender:driverName())
 end, ac.SharedNamespace.ServerScript)
 
+local startIntroFn = nil      -- se asigna más abajo (startIntro)
+local introTestEvent = ac.OnlineEvent({
+    key = ac.StructItem.key("MGE Intro Test"),
+    seconds = ac.StructItem.float(),
+}, function(sender, message)
+    log("Prueba de intro pedida por " .. sender:driverName() .. " (" .. tostring(message.seconds) .. " s)")
+    if startIntroFn then startIntroFn(message.seconds, true) end
+end, ac.SharedNamespace.ServerScript)
+
 -- Cola de envíos espaciados (varios eventos en el mismo cuadro pueden perderse)
 local sendQueue = {}
 local function queueSend(delay, fn) sendQueue[#sendQueue + 1] = { t = delay, fn = fn } end
@@ -240,7 +258,7 @@ local intro = {
     fly = 0, grid = 0, stand = 0,
     gridList = {}, standRows = {},
     cam = nil, camPos = nil, camLook = nil,
-    pathOk = true, arrowsOk = true,
+    pathOk = true, lastStage = 0,
     lastSessionType = -1, done = false,
 }
 
@@ -266,6 +284,8 @@ local function endIntro(reason)
     releaseCamera()
 end
 
+local OVERVIEW_HOLD
+local samplePath, calibrateHandedness
 local function startIntro(remainingSeconds, isTest)
     if intro.running then return end
     local avail = remainingSeconds - 4
@@ -279,14 +299,26 @@ local function startIntro(remainingSeconds, isTest)
     intro.startRem = remainingSeconds
     intro.testT = 0
     intro.total = avail
-    intro.fly = avail * 0.42
-    intro.grid = avail * 0.30
-    intro.stand = avail - intro.fly - intro.grid
+    intro.fly = math.max(OVERVIEW_HOLD + 5, avail * 0.24)     -- mapa: corto, ya que el protagonista es la grilla
+    intro.stand = avail * 0.24
+    intro.grid = avail - intro.fly - intro.stand
     intro.gridList = buildGrid()
+    intro.fastest = nil
+    for _, g in ipairs(intro.gridList) do
+        if g.time and (not intro.fastest or g.time < intro.fastest) then intro.fastest = g.time end
+    end
     intro.standRows = parseStandings(store.standings)
-    intro.pathOk, intro.arrowsOk = true, true
+    intro.pathOk = true
+    intro.lastStage = 0
+    intro.path, intro.mapCam, intro.gridRight, intro.gridRef = nil, nil, nil, nil
     intro.done = true
-    log(string.format("Intro iniciada: %.0f s (sobrevuelo %.0f / grilla %.0f / tabla %.0f), %d autos en grilla, %d en tabla",
+    calibrateHandedness()
+    local okPath, errPath = pcall(samplePath)
+    if not okPath then
+        intro.path = nil
+        log("No se pudo leer el trazado del circuito (" .. tostring(errPath) .. "): se omite el mapa")
+    end
+    log(string.format("Intro iniciada: %.0f s (mapa %.0f / grilla %.0f / tabla %.0f), %d autos en grilla, %d en tabla",
         avail, intro.fly, intro.grid, intro.stand, #intro.gridList, #intro.standRows))
     local cam, err = ac.grabCamera("MGE intro de campeonato")
     if cam then
@@ -296,6 +328,19 @@ local function startIntro(remainingSeconds, isTest)
     else
         log("No se pudo tomar la cámara (" .. tostring(err) .. "): se muestran solo los carteles")
     end
+end
+
+startIntroFn = startIntro
+
+-- Prueba para todos: primero reenvía título y tabla, y recién después dispara la intro de prueba
+local function testIntroForAll()
+    broadcastChampionship()
+    local delay = 3.0
+    queueSend(delay, function() introTestEvent({ seconds = 46 }) end)
+    -- el que manda no siempre recibe su propio evento: arranca la suya a la vez
+    -- (si ya arrancó por el eco, startIntro no hace nada porque ya está corriendo)
+    queueSend(delay + 0.05, function() startIntro(46, true) end)
+    log("Prueba de intro para todos programada en " .. delay .. " s")
 end
 
 local function elapsed()
@@ -325,22 +370,134 @@ local function setCamera(pos, target, dt, smooth)
     cam.transform.look:set(dir)
 end
 
-local flightProgress = 0
+-- Trazado del circuito, muestreado una vez al arrancar la intro
+samplePath = function()
+    local pts = {}
+    local N = 260
+    local cx, cz = 0, 0
+    for i = 0, N do
+        local pt = trackPoint(i / N)
+        pts[i + 1] = vec3(pt.x, pt.y, pt.z)
+        cx = cx + pt.x
+        cz = cz + pt.z
+    end
+    cx, cz = cx / (N + 1), cz / (N + 1)
+    local cy = 0
+    local R = 1
+    for _, pt in ipairs(pts) do
+        cy = cy + pt.y
+        local d = math.sqrt((pt.x - cx) ^ 2 + (pt.z - cz) ^ 2)
+        if d > R then R = d end
+    end
+    cy = cy / #pts
+    intro.path = { pts = pts, center = vec3(cx, cy, cz), radius = R }
+end
 
+OVERVIEW_HOLD = 3.2    -- segundos finales con el circuito completo a la vista
+local OVERVIEW_FOV = 50
+
+-- Cámara aérea del mapa: baja desde una vista oblicua hasta quedar cenital
 local function updateCameraFly(t, dt)
-    local p = easeInOut(t)
-    flightProgress = p
+    if not intro.path then return end
     local okAll, err = pcall(function()
-        local height = 140 + 30 * math.sin(t * math.pi)
-        local camP = p - 0.018
-        local pos = trackPoint(camP) + vec3(0, height, 0)
-        local target = trackPoint(p + 0.025)
-        setCamera(pos, target, dt, 2.5)
-        intro.cam.fov = 58
+        local e = easeInOut(t)
+        local pitch = math.rad(46 + 38 * e)
+        local yaw = math.rad(28 * (1 - e))
+        local look = vec3(math.cos(pitch) * math.sin(yaw), -math.sin(pitch), math.cos(pitch) * math.cos(yaw))
+        local fov = OVERVIEW_FOV
+        local dist = intro.path.radius * 2.55 / math.tan(math.rad(fov * 0.5)) * 0.58
+        local pos = intro.path.center - look * dist
+        local target = intro.path.center
+        setCamera(pos, target, dt, nil)      -- sin suavizado: ya es una curva suave
+        intro.cam.fov = fov
+        intro.mapCam = { pos = pos:clone(), look = (target - pos):normalize(), fov = fov }
     end)
     if not okAll then
-        if intro.pathOk then log("ERROR moviendo la cámara por el trazado: " .. tostring(err)) end
+        if intro.pathOk then log("ERROR moviendo la cámara aérea: " .. tostring(err)) end
         intro.pathOk = false
+        intro.path = nil
+        releaseCamera()
+    end
+end
+
+-- Lado "derecho" de la pantalla según el sentido real de los ejes del juego (se calibra con un auto)
+local handedness = 1
+calibrateHandedness = function()
+    handedness = 1
+    pcall(function()
+        local g = intro.gridList[1]
+        local c = g and ac.getCar(g.idx)
+        if not c then return end
+        local look, up, side = c.look, c.up, c.side
+        -- cross(up, look): (up.y*look.z - up.z*look.y, up.z*look.x - up.x*look.z, up.x*look.y - up.y*look.x)
+        local cx = up.y * look.z - up.z * look.y
+        local cy = up.z * look.x - up.x * look.z
+        local cz = up.x * look.y - up.y * look.x
+        local d = cx * side.x + cy * side.y + cz * side.z
+        if d < 0 then handedness = -1 end
+    end)
+    log("Calibración de lados: " .. handedness)
+end
+
+-- Grilla vista de frente: la cámara se pone adelante de la fila y mira hacia atrás, hacia los autos
+local function gridRowCenter(row)
+    local list = intro.gridList
+    local sum, n = vec3(0, 0, 0), 0
+    for k = row * 2 - 1, row * 2 do
+        local g = list[k]
+        local c = g and ac.getCar(g.idx)
+        if c then sum = sum + c.position; n = n + 1 end
+    end
+    if n == 0 then return nil end
+    return sum / n
+end
+
+local function gridForward()
+    local g1 = intro.gridList[1]
+    local c = g1 and ac.getCar(g1.idx)
+    if not c then return nil end
+    local fwd = c.look:clone()
+    fwd.y = 0
+    if fwd:length() < 0.01 then return nil end
+    return fwd:normalize()
+end
+
+local PER_PAGE = 6
+
+local function gridPages()
+    local rowsTotal = math.ceil(#intro.gridList / 2)
+    return rowsTotal, math.max(1, math.ceil(rowsTotal / PER_PAGE))
+end
+
+local function updateCameraGrid(t, dt)
+    local okAll, err = pcall(function()
+        local fwd = gridForward()
+        if not fwd then return end
+        local rowsTotal, pages = gridPages()
+        local page = math.min(pages - 1, math.floor(t * pages))
+        local pageT = t * pages - page
+        local firstRow = page * PER_PAGE + 1
+        local lastRow = math.min(rowsTotal, firstRow + PER_PAGE - 1)
+        local frontCenter = gridRowCenter(firstRow)
+        if not frontCenter then return end
+        local focus = vec3(0, 0, 0)
+        local nf = 0
+        for r = firstRow, math.min(lastRow, firstRow + 2) do
+            local rc = gridRowCenter(r)
+            if rc then focus = focus + rc; nf = nf + 1 end
+        end
+        focus = focus / math.max(1, nf)
+        local right = vec3(-fwd.z, 0, fwd.x) * handedness            -- derecha de la cámara (mira hacia atrás)
+        local dolly = 15 - 4 * easeInOut(pageT)
+        local pos = frontCenter + fwd * dolly + vec3(0, 3.1, 0) + right * (1.8 * math.sin(pageT * 2.2))
+        local target = focus + vec3(0, 0.9, 0)
+        setCamera(pos, target, dt, 3)
+        intro.cam.fov = 44
+        intro.gridRight = right
+        intro.gridRef = gridRowCenter(1)
+    end)
+    if not okAll then
+        log("ERROR en cámara de grilla: " .. tostring(err))
         releaseCamera()
     end
 end
@@ -349,36 +506,13 @@ local function gridAnchor()
     local g1 = intro.gridList[1]
     if not g1 then return nil end
     local sum, n = vec3(0, 0, 0), 0
-    local fwd = nil
     for i = 1, math.min(4, #intro.gridList) do
         local c = ac.getCar(intro.gridList[i].idx)
-        if c then
-            sum = sum + c.position
-            n = n + 1
-            if i == 1 then fwd = c.look:clone() end
-        end
+        if c then sum = sum + c.position; n = n + 1 end
     end
+    local fwd = gridForward()
     if n == 0 or not fwd then return nil end
-    fwd.y = 0
-    if fwd:length() < 0.01 then return nil end
-    return sum / n, fwd:normalize()
-end
-
-local function updateCameraGrid(t, dt)
-    local okAll, err = pcall(function()
-        local center, fwd = gridAnchor()
-        if not center then return end
-        local side = vec3(fwd.z, 0, -fwd.x)
-        local back = 16 - 7 * easeInOut(t)
-        local pos = center - fwd * back + vec3(0, 4.2, 0) + side * (2.5 * math.sin(t * 1.5))
-        local target = center + fwd * 5 + vec3(0, 0.8, 0)
-        setCamera(pos, target, dt, 3)
-        intro.cam.fov = 42
-    end)
-    if not okAll then
-        if intro.pathOk then log("ERROR en cámara de grilla: " .. tostring(err)) end
-        releaseCamera()
-    end
+    return sum / n, fwd
 end
 
 local function updateCameraStand(t, dt)
@@ -388,9 +522,9 @@ local function updateCameraStand(t, dt)
         local side = vec3(fwd.z, 0, -fwd.x)
         local ang = math.rad(-35 + 70 * easeInOut(t))
         local r = 15
-        local off = fwd * (-math.cos(ang) * r) + side * (math.sin(ang) * r)
+        local off = fwd * (math.cos(ang) * r) + side * (math.sin(ang) * r)
         local pos = center + off + vec3(0, 3.6 + 1.5 * t, 0)
-        local target = center + fwd * 3 + vec3(0, 0.8, 0)
+        local target = center - fwd * 3 + vec3(0, 0.8, 0)
         setCamera(pos, target, dt, 3)
         intro.cam.fov = 45
     end)
@@ -471,34 +605,16 @@ function script.update(dt)
             endIntro("fin")
         else
             local stage, t = stageAt(e)
+            if stage ~= intro.lastStage then
+                intro.lastStage = stage
+                intro.camPos, intro.camLook = nil, nil     -- corte limpio entre etapas (queda tapado por el fundido a negro)
+            end
             if intro.cam then
                 if stage == 1 then updateCameraFly(t, dt)
                 elseif stage == 2 then updateCameraGrid(t, dt)
                 else updateCameraStand(t, dt) end
             end
         end
-    end
-end
-
--- ===== Flechas de sentido en el trazado (3D) =====
-function script.draw3D()
-    if not intro.running or not intro.arrowsOk then return end
-    local stage = stageAt(elapsed())
-    if stage ~= 1 then return end
-    local ok, err = pcall(function()
-        local p0 = flightProgress
-        local step = 0.012
-        for k = 0, 24 do
-            local pa = p0 + k * step
-            local a = trackPoint(pa) + vec3(0, 1.5, 0)
-            local b = trackPoint(pa + step * 0.7) + vec3(0, 1.5, 0)
-            local fade = 1 - k / 26
-            render.debugArrow(a, b, 6, rgbm(1.0, 0.25, 0.1, fade))
-        end
-    end)
-    if not ok then
-        intro.arrowsOk = false
-        log("No se pueden dibujar las flechas 3D (" .. tostring(err) .. "): el sentido se indica solo con texto")
     end
 end
 
@@ -541,9 +657,47 @@ local function drawGridCard(x, y, w, h, g, alpha)
     local tw = ui.measureText(tm).x
     textAt(x + w - tw - 12, y + 6, tm, rgbm(1, 0.82, 0.2, alpha))
     ui.popFont()
+    if g.time and intro.fastest then
+        local isFastest = (g.time <= intro.fastest)
+        local gapText = isFastest and "POLE" or formatGap(g.time - intro.fastest)
+        local gw = ui.measureText(gapText).x
+        local col = isFastest and rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha) or rgbm(0.82, 0.82, 0.86, alpha)
+        textAt(x + w - gw - 12, y + h - 24, gapText, col)
+    end
     local sub = string.upper(g.brand ~= "" and g.brand or "") ..
         ((g.carName ~= "" and g.brand ~= "") and ("  ·  " .. g.carName) or g.carName)
-    textAt(textX, y + h - 24, fitText(sub, w - 70 - 10), rgbm(0.75, 0.75, 0.78, alpha))
+    textAt(textX, y + h - 24, fitText(sub, w - 70 - 100), rgbm(0.75, 0.75, 0.78, alpha))
+end
+
+-- Proyección propia (conocemos la cámara exacta que estamos poniendo)
+local function project(pt, w, h)
+    local m = intro.mapCam
+    if not m then return nil end
+    local look = m.look
+    local right = vec3(look.z, 0, -look.x)
+    local rl = right:length()
+    if rl < 1e-4 then return nil end
+    right = right / rl
+    local up = vec3(look.y * right.z - look.z * right.y, look.z * right.x - look.x * right.z, look.x * right.y - look.y * right.x)
+    local v = pt - m.pos
+    local z = v.x * look.x + v.y * look.y + v.z * look.z
+    if z < 1 then return nil end
+    local x = v.x * right.x + v.y * right.y + v.z * right.z
+    local y = v.x * up.x + v.y * up.y + v.z * up.z
+    local tf = math.tan(math.rad(m.fov * 0.5))
+    local aspect = w / h
+    return vec2(w * 0.5 + (x / (z * tf * aspect)) * w * 0.5, h * 0.5 - (y / (z * tf)) * h * 0.5)
+end
+
+local lineOk = true
+local function segment(a, b, color, thick)
+    if lineOk then
+        local ok = pcall(function() ui.drawLine(a, b, color, thick) end)
+        if ok then return end
+        lineOk = false
+        log("ui.drawLine no disponible: se dibuja el trazo con puntos")
+    end
+    ui.drawCircleFilled(a, thick * 0.5, color, 8)
 end
 
 local function drawStageFly(w, h, t, alpha)
@@ -554,20 +708,69 @@ local function drawStageFly(w, h, t, alpha)
     local tw = ui.measureText(title).x
     local boxW = math.min(w * 0.9, tw + 80)
     local x0 = (w - boxW) * 0.5
-    local y0 = h * 0.12
+    local y0 = h * 0.10
     ui.drawRectFilled(vec2(x0, y0), vec2(x0 + boxW, y0 + 70), rgbm(0.04, 0.04, 0.05, 0.80 * alpha), 6)
     ui.drawRectFilled(vec2(x0, y0 + 64), vec2(x0 + boxW * clamp01(t * 3), y0 + 70), rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha))
     textCentered(w * 0.5, y0 + 14, fitText(title, boxW - 40), rgbm(1, 1, 1, alpha))
     ui.popFont()
 
-    -- sentido de carrera
+    -- mapa: un punto recorre el circuito y deja el trazo en rojo
+    if intro.path and intro.mapCam then
+        local pts = intro.path.pts
+        local n = #pts
+        local tracePhase = math.max(2, intro.fly - OVERVIEW_HOLD)
+        local progress = clamp01((t * intro.fly) / tracePhase)
+        progress = easeInOut(progress)
+        local upto = progress * (n - 1)
+        local prev = nil
+        local screenPts = {}
+        for i = 1, n do
+            screenPts[i] = project(pts[i], w, h)
+        end
+        -- circuito completo, tenue, como guía
+        for i = 2, n do
+            local a, b = screenPts[i - 1], screenPts[i]
+            if a and b then segment(a, b, rgbm(1, 1, 1, 0.22 * alpha), 4) end
+        end
+        -- trazo ya recorrido en rojo
+        local last = math.floor(upto) + 1
+        for i = 2, math.min(n, last) do
+            local a, b = screenPts[i - 1], screenPts[i]
+            if a and b then segment(a, b, rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 7) end
+        end
+        -- cabeza: punto blanco con halo
+        local i0 = math.min(n - 1, math.floor(upto) + 1)
+        local frac = upto - math.floor(upto)
+        local a, b = screenPts[i0], screenPts[math.min(n, i0 + 1)]
+        if a and b then
+            local head = vec2(a.x + (b.x - a.x) * frac, a.y + (b.y - a.y) * frac)
+            if last > 1 then segment(a, head, rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 7) end
+            local done = progress >= 0.999
+            local pulse = 0.75 + 0.25 * math.sin(sim.currentSessionTime / 120)
+            ui.drawCircleFilled(head, done and 9 or 16 * pulse, rgbm(1, 0.25, 0.2, 0.35 * alpha), 20)
+            ui.drawCircleFilled(head, done and 6 or 8, rgbm(1, 1, 1, alpha), 16)
+        end
+        -- línea de meta
+        local s0 = screenPts[1]
+        if s0 then ui.drawCircleFilled(s0, 5, rgbm(1, 1, 1, alpha), 12) end
+    end
+
     ui.pushFont(ui.Font.Title)
     local pulse = 0.65 + 0.35 * math.sin(sim.currentSessionTime / 220)
-    local arrows = ""
-    local n = (math.floor(sim.currentSessionTime / 250) % 3) + 1
-    for _ = 1, n do arrows = arrows .. "▶" end
-    textCentered(w * 0.5, h * 0.80, "SENTIDO DE CARRERA  " .. arrows, rgbm(1, 1, 1, alpha * pulse))
+    textCentered(w * 0.5, h * 0.82, "SENTIDO DE CARRERA", rgbm(1, 1, 1, alpha * pulse))
     ui.popFont()
+end
+
+local function gridSide(g, ref)
+    -- true si el auto se ve del lado derecho de la pantalla
+    local okc, lat = pcall(function()
+        local c = ac.getCar(g.idx)
+        local r = intro.gridRight
+        if not (c and r and ref) then return 0 end
+        local d = c.position - ref
+        return d.x * r.x + d.y * r.y + d.z * r.z
+    end)
+    return okc and lat or 0
 end
 
 local function drawStageGrid(w, h, t, alpha)
@@ -581,29 +784,34 @@ local function drawStageGrid(w, h, t, alpha)
         ui.popFont()
         return
     end
-    local rowsTotal = math.ceil(#list / 2)
-    local perPage = 6
-    local pages = math.max(1, math.ceil(rowsTotal / perPage))
+    local rowsTotal, pages = gridPages()
     local page = math.min(pages - 1, math.floor(t * pages))
     local cardW = math.min(430, w * 0.30)
     local cardH = 64
     local gap = 12
-    local firstRow = page * perPage + 1
-    local lastRow = math.min(rowsTotal, firstRow + perPage - 1)
-    local startY = h * 0.24
+    local firstRow = page * PER_PAGE + 1
+    local lastRow = math.min(rowsTotal, firstRow + PER_PAGE - 1)
     local pageT = (t * pages) - page
     local pageAlpha = alpha * clamp01(math.min(pageT * 6, (1 - pageT) * 6))
+    local baseY = h * 0.885 - cardH           -- la fila más adelantada abajo, como se ve en cámara
+    local ref = intro.gridRef
     for row = firstRow, lastRow do
-        local y = startY + (row - firstRow) * (cardH + gap)
-        local a = list[row * 2 - 1]
-        local b = list[row * 2]
-        local slide = (1 - clamp01(pageT * 5 - (row - firstRow) * 0.3)) * 60
-        if a then drawGridCard(w * 0.03 - slide, y, cardW, cardH, a, pageAlpha) end
-        if b then drawGridCard(w - w * 0.03 - cardW + slide, y, cardW, cardH, b, pageAlpha) end
+        local i = row - firstRow
+        local y = baseY - i * (cardH + gap)
+        local a, b = list[row * 2 - 1], list[row * 2]
+        local slide = (1 - clamp01(pageT * 5 - i * 0.3)) * 60
+        local leftCar, rightCar
+        if a and b then
+            if gridSide(a, ref) > gridSide(b, ref) then rightCar, leftCar = a, b else rightCar, leftCar = b, a end
+        elseif a then
+            if gridSide(a, ref) >= 0 then rightCar = a else leftCar = a end
+        end
+        if leftCar then drawGridCard(w * 0.03 - slide, y, cardW, cardH, leftCar, pageAlpha) end
+        if rightCar then drawGridCard(w - w * 0.03 - cardW + slide, y, cardW, cardH, rightCar, pageAlpha) end
     end
     if pages > 1 then
         ui.pushFont(ui.Font.Main)
-        textCentered(w * 0.5, h * 0.88, string.format("%d / %d", page + 1, pages), rgbm(0.8, 0.8, 0.82, alpha))
+        textCentered(w * 0.5, h * 0.91, string.format("%d / %d", page + 1, pages), rgbm(0.8, 0.8, 0.82, alpha))
         ui.popFont()
     end
 end
@@ -726,6 +934,14 @@ local function drawAdminPanel()
             end
             ui_state.standings = text
         end
+        if ui.button("Probar intro (TODOS)") then
+            store.title = trim(ui_state.title)
+            store.active = ui_state.active and 1 or 0
+            store.standings = ui_state.standings
+            testIntroForAll()
+            notify("Campeonato", "Prueba de intro para todos en 3 segundos")
+        end
+        ui.sameLine()
         if ui.button("Probar intro (solo yo)") then
             store.title = trim(ui_state.title)
             store.standings = ui_state.standings
@@ -785,6 +1001,19 @@ ac.onOnlineWelcome(function(message, config)
         function()
             broadcastChampionship()
             notify("Campeonato", "Título y tabla reenviados")
+        end,
+        adminFlag
+    )
+
+    -- Botón simple: probar la intro con todos los pilotos conectados
+    ui.registerOnlineExtra(
+        ui.Icons.Flag,
+        "🏆 Campeonato: probar intro con todos",
+        function() return true end,
+        nil,
+        function()
+            testIntroForAll()
+            notify("Campeonato", "Prueba de intro para todos en 3 segundos")
         end,
         adminFlag
     )
