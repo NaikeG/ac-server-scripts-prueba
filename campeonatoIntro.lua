@@ -30,7 +30,7 @@ local store = ac.storage({
     standings = "",
 }, "mgeChampIntro")
 
-local introStartSeconds = 50
+local introStartSeconds = 50   -- 10 s después del cambio qualy->carrera (espera de 60 s)
 local adminFlag = ui.OnlineExtraFlags.Admin
 local armedAdmin = false        -- true si ESTE cliente mandó datos (reenvía antes de la carrera)
 local resentThisRace = false
@@ -284,11 +284,13 @@ local function endIntro(reason)
     releaseCamera()
 end
 
-local OVERVIEW_HOLD
+local OVERVIEW_HOLD, PULL_BACK
+local INTRO_DURATION, INTRO_END_MARGIN = 40, 10
 local samplePath, calibrateHandedness
 local function startIntro(remainingSeconds, isTest)
     if intro.running then return end
-    local avail = remainingSeconds - 4
+    -- La intro dura INTRO_DURATION s y termina INTRO_END_MARGIN s antes de la largada
+    local avail = math.min(INTRO_DURATION, remainingSeconds - INTRO_END_MARGIN)
     if avail < 12 then
         log("No hay tiempo suficiente para la intro (" .. string.format("%.1f", remainingSeconds) .. " s)")
         intro.done = true
@@ -299,10 +301,20 @@ local function startIntro(remainingSeconds, isTest)
     intro.startRem = remainingSeconds
     intro.testT = 0
     intro.total = avail
-    intro.fly = math.max(OVERVIEW_HOLD + 5, avail * 0.24)     -- mapa: corto, ya que el protagonista es la grilla
-    intro.stand = avail * 0.24
-    intro.grid = avail - intro.fly - intro.stand
+    intro.fly = math.max(OVERVIEW_HOLD + PULL_BACK + 3, avail * 0.22)
     intro.gridList = buildGrid()
+    local n = #intro.gridList
+    local trans = 3.0                                  -- descenso desde el mapa hasta el primer auto
+    local gridMax = avail - intro.fly - avail * 0.15   -- como máximo, lo que deje una tabla de al menos ~15%
+    if n > 0 then
+        local slot = math.min(3.6, (gridMax - trans) / n)
+        intro.slot = math.max(0.6, slot)
+        intro.trans = trans
+        intro.grid = trans + n * intro.slot
+    else
+        intro.slot, intro.trans, intro.grid = 1, 1, 4
+    end
+    intro.stand = avail - intro.fly - intro.grid        -- lo que sobra va a la tabla del campeonato
     intro.fastest = nil
     for _, g in ipairs(intro.gridList) do
         if g.time and (not intro.fastest or g.time < intro.fastest) then intro.fastest = g.time end
@@ -310,6 +322,7 @@ local function startIntro(remainingSeconds, isTest)
     intro.standRows = parseStandings(store.standings)
     intro.pathOk = true
     intro.lastStage = 0
+    intro.bFrom, intro.gFrom, intro.mapProgress = nil, nil, 0
     intro.path, intro.mapCam, intro.gridRight, intro.gridRef = nil, nil, nil, nil
     intro.done = true
     calibrateHandedness()
@@ -336,10 +349,10 @@ startIntroFn = startIntro
 local function testIntroForAll()
     broadcastChampionship()
     local delay = 3.0
-    queueSend(delay, function() introTestEvent({ seconds = 46 }) end)
+    queueSend(delay, function() introTestEvent({ seconds = 50 }) end)
     -- el que manda no siempre recibe su propio evento: arranca la suya a la vez
     -- (si ya arrancó por el eco, startIntro no hace nada porque ya está corriendo)
-    queueSend(delay + 0.05, function() startIntro(46, true) end)
+    queueSend(delay + 0.05, function() startIntro(INTRO_DURATION + INTRO_END_MARGIN, true) end)
     log("Prueba de intro para todos programada en " .. delay .. " s")
 end
 
@@ -394,23 +407,61 @@ samplePath = function()
 end
 
 OVERVIEW_HOLD = 3.2    -- segundos finales con el circuito completo a la vista
+PULL_BACK = 2.2        -- segundos que tarda la cámara en alejarse hasta la vista cenital
 local OVERVIEW_FOV = 50
+local FLY_FOV = 60
 
--- Cámara aérea del mapa: baja desde una vista oblicua hasta quedar cenital
+local function lerpVec(a, b, s) return a + (b - a) * s end
+
+-- Cámara "de seguimiento" aérea: va detrás del punto, alta, mirando hacia delante
+local function flyCamPose(p)
+    local pos = trackPoint(p - 0.030) + vec3(0, 170, 0)
+    local target = trackPoint(p + 0.020)
+    return pos, target
+end
+
+-- Vista cenital con todo el circuito
+local function overviewPose()
+    local pitch = math.rad(84)
+    local look = vec3(math.cos(pitch) * 0, -math.sin(pitch), math.cos(pitch))
+    local dist = intro.path.radius * 2.55 / math.tan(math.rad(OVERVIEW_FOV * 0.5)) * 0.58
+    return intro.path.center - look * dist, intro.path.center
+end
+
+local function publishMapCam()
+    if not (intro.cam and intro.camPos and intro.camLook) then return end
+    intro.mapCam = {
+        pos = intro.camPos:clone(),
+        look = (intro.camLook - intro.camPos):normalize(),
+        fov = intro.cam.fov,
+    }
+end
+
+-- Etapa 1: el punto recorre el circuito (cámara siguiéndolo), la cámara se aleja y muestra el circuito entero
 local function updateCameraFly(t, dt)
     if not intro.path then return end
     local okAll, err = pcall(function()
-        local e = easeInOut(t)
-        local pitch = math.rad(46 + 38 * e)
-        local yaw = math.rad(28 * (1 - e))
-        local look = vec3(math.cos(pitch) * math.sin(yaw), -math.sin(pitch), math.cos(pitch) * math.cos(yaw))
-        local fov = OVERVIEW_FOV
-        local dist = intro.path.radius * 2.55 / math.tan(math.rad(fov * 0.5)) * 0.58
-        local pos = intro.path.center - look * dist
-        local target = intro.path.center
-        setCamera(pos, target, dt, nil)      -- sin suavizado: ya es una curva suave
-        intro.cam.fov = fov
-        intro.mapCam = { pos = pos:clone(), look = (target - pos):normalize(), fov = fov }
+        local drawT = t * intro.fly
+        local tracePhase = math.max(3, intro.fly - OVERVIEW_HOLD - PULL_BACK)
+        if drawT < tracePhase then
+            -- A: seguimiento
+            local p = easeInOut(clamp01(drawT / tracePhase))
+            local pos, target = flyCamPose(p)
+            setCamera(pos, target, dt, 3)
+            intro.cam.fov = FLY_FOV
+            intro.mapProgress = p
+        else
+            intro.mapProgress = 1
+            if not intro.bFrom then
+                intro.bFrom = { pos = intro.camPos:clone(), look = intro.camLook:clone(), fov = intro.cam.fov }
+            end
+            local pos, target = overviewPose()
+            local s = easeInOut(clamp01((drawT - tracePhase) / PULL_BACK))
+            -- B (alejarse) y C (circuito completo): mezcla desde donde estaba hasta la vista cenital
+            setCamera(lerpVec(intro.bFrom.pos, pos, s), lerpVec(intro.bFrom.look, target, s), dt, nil)
+            intro.cam.fov = intro.bFrom.fov + (OVERVIEW_FOV - intro.bFrom.fov) * s
+        end
+        publishMapCam()
     end)
     if not okAll then
         if intro.pathOk then log("ERROR moviendo la cámara aérea: " .. tostring(err)) end
@@ -469,32 +520,79 @@ local function gridPages()
     return rowsTotal, math.max(1, math.ceil(rowsTotal / PER_PAGE))
 end
 
+-- Pose de cámara para un auto: de frente, un poco hacia afuera de la parrilla, baja
+local function carPose(k, fwd)
+    local g = intro.gridList[k]
+    local c = g and ac.getCar(g.idx)
+    if not c then return nil end
+    local carRight = vec3(fwd.z, 0, -fwd.x) * handedness            -- derecha del sentido de marcha
+    local ref = intro.gridRef or c.position
+    local lat = (c.position.x - ref.x) * carRight.x + (c.position.z - ref.z) * carRight.z
+    local outward = (lat >= 0) and 1 or -1
+    local pos = c.position + fwd * 7.2 + carRight * (3.3 * outward) + vec3(0, 1.25, 0)
+    local target = c.position + vec3(0, 0.55, 0) - fwd * 0.4
+    return pos, target
+end
+
+-- Índice del auto en pantalla y avance (0..1) dentro de su tramo, según el tiempo de la etapa
+local function currentCar(t)
+    local n = #intro.gridList
+    local ts = t * intro.grid
+    local u = (ts - intro.trans) / intro.slot
+    if n == 0 or u < 0 then return 0, 0 end
+    local k = math.floor(u) + 1
+    if k > n then k = n; u = n end
+    return k, u - math.floor(u)
+end
+
 local function updateCameraGrid(t, dt)
     local okAll, err = pcall(function()
         local fwd = gridForward()
         if not fwd then return end
-        local rowsTotal, pages = gridPages()
-        local page = math.min(pages - 1, math.floor(t * pages))
-        local pageT = t * pages - page
-        local firstRow = page * PER_PAGE + 1
-        local lastRow = math.min(rowsTotal, firstRow + PER_PAGE - 1)
-        local frontCenter = gridRowCenter(firstRow)
-        if not frontCenter then return end
-        local focus = vec3(0, 0, 0)
-        local nf = 0
-        for r = firstRow, math.min(lastRow, firstRow + 2) do
-            local rc = gridRowCenter(r)
-            if rc then focus = focus + rc; nf = nf + 1 end
-        end
-        focus = focus / math.max(1, nf)
         local right = vec3(-fwd.z, 0, fwd.x) * handedness            -- derecha de la cámara (mira hacia atrás)
-        local dolly = 15 - 4 * easeInOut(pageT)
-        local pos = frontCenter + fwd * dolly + vec3(0, 3.1, 0) + right * (1.8 * math.sin(pageT * 2.2))
-        local target = focus + vec3(0, 0.9, 0)
-        setCamera(pos, target, dt, 3)
-        intro.cam.fov = 44
         intro.gridRight = right
         intro.gridRef = gridRowCenter(1)
+
+        local ts = t * intro.grid
+        local k, tau = currentCar(t)
+        local pos, target, fov
+        if k == 0 then
+            -- descenso continuo desde la vista cenital del circuito hasta el primer auto
+            local p1, t1 = carPose(1, fwd)
+            if not p1 then return end
+            if intro.camPos and intro.cam then
+                if not intro.gFrom then
+                    intro.gFrom = { pos = intro.camPos:clone(), look = intro.camLook:clone(), fov = intro.cam.fov }
+                end
+                local s = easeInOut(clamp01(ts / intro.trans))
+                pos = lerpVec(intro.gFrom.pos, p1, s)
+                target = lerpVec(intro.gFrom.look, t1, s)
+                fov = intro.gFrom.fov + (40 - intro.gFrom.fov) * s
+                setCamera(pos, target, dt, nil)
+                intro.cam.fov = fov
+                publishMapCam()
+                return
+            end
+            pos, target, fov = p1, t1, 40
+        else
+            -- mantiene el plano sobre el auto k y pasa al siguiente en el último tramo de su turno
+            local pA, tA = carPose(k, fwd)
+            if not pA then return end
+            pos, target = pA, tA
+            if k < #intro.gridList then
+                local pB, tB = carPose(k + 1, fwd)
+                if pB then
+                    local s = easeInOut(clamp01((tau - 0.58) / 0.42))
+                    pos = lerpVec(pA, pB, s)
+                    target = lerpVec(tA, tB, s)
+                end
+            end
+            -- leve avance de cámara mientras se muestra el auto
+            pos = pos - fwd * (0.9 * (1 - tau)) * (k < #intro.gridList and 1 or 0.5)
+            fov = 40
+        end
+        setCamera(pos, target, dt, nil)
+        intro.cam.fov = fov
     end)
     if not okAll then
         log("ERROR en cámara de grilla: " .. tostring(err))
@@ -607,7 +705,19 @@ function script.update(dt)
             local stage, t = stageAt(e)
             if stage ~= intro.lastStage then
                 intro.lastStage = stage
-                intro.camPos, intro.camLook = nil, nil     -- corte limpio entre etapas (queda tapado por el fundido a negro)
+                intro.bFrom, intro.gFrom = nil, nil
+                if stage ~= 2 then
+                    intro.camPos, intro.camLook = nil, nil  -- corte limpio (tapado por el fundido a negro); mapa -> grilla es continuo
+                end
+            end
+            if stage == 2 and not intro.cam then
+                local okRef = pcall(function()
+                    local fwd = gridForward()
+                    if fwd then
+                        intro.gridRight = vec3(-fwd.z, 0, fwd.x) * handedness
+                        intro.gridRef = gridRowCenter(1)
+                    end
+                end)
             end
             if intro.cam then
                 if stage == 1 then updateCameraFly(t, dt)
@@ -643,30 +753,33 @@ local WHITE = rgbm(1, 1, 1, 1)
 local GREY = rgbm(0.75, 0.75, 0.78, 1)
 
 local function drawGridCard(x, y, w, h, g, alpha)
-    ui.drawRectFilled(vec2(x, y), vec2(x + w, y + h), rgbm(0.04, 0.04, 0.05, 0.86 * alpha), 6)
-    ui.drawRectFilled(vec2(x, y), vec2(x + 5, y + h), rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 3)
+    ui.drawRectFilled(vec2(x, y), vec2(x + w, y + h), rgbm(0.04, 0.04, 0.05, 0.88 * alpha), 8)
+    ui.drawRectFilled(vec2(x, y), vec2(x + 6, y + h), rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 3)
     ui.pushFont(ui.Font.Huge)
     local posText = tostring(g.pos)
-    textAt(x + 18, y + (h - ui.measureText(posText).y) * 0.5, posText, rgbm(1, 1, 1, alpha))
+    textAt(x + 20, y + (h - ui.measureText(posText).y) * 0.5, posText, rgbm(1, 1, 1, alpha))
     ui.popFont()
-    local textX = x + 70
-    local rightW = 118
+    local textX = x + 82
+    local rightW = 130
     ui.pushFont(ui.Font.Title)
-    textAt(textX, y + 6, fitText(g.name, w - 70 - rightW - 10), rgbm(1, 1, 1, alpha))
+    textAt(textX, y + 10, fitText(g.name, w - 82 - rightW - 10), rgbm(1, 1, 1, alpha))
     local tm = formatTime(g.time)
     local tw = ui.measureText(tm).x
-    textAt(x + w - tw - 12, y + 6, tm, rgbm(1, 0.82, 0.2, alpha))
+    textAt(x + w - tw - 14, y + 10, tm, rgbm(1, 0.82, 0.2, alpha))
     ui.popFont()
     if g.time and intro.fastest then
         local isFastest = (g.time <= intro.fastest)
         local gapText = isFastest and "POLE" or formatGap(g.time - intro.fastest)
         local gw = ui.measureText(gapText).x
         local col = isFastest and rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha) or rgbm(0.82, 0.82, 0.86, alpha)
-        textAt(x + w - gw - 12, y + h - 24, gapText, col)
+        ui.pushFont(ui.Font.Title)
+        gw = ui.measureText(gapText).x
+        textAt(x + w - gw - 14, y + h - 34, gapText, col)
+        ui.popFont()
     end
     local sub = string.upper(g.brand ~= "" and g.brand or "") ..
         ((g.carName ~= "" and g.brand ~= "") and ("  ·  " .. g.carName) or g.carName)
-    textAt(textX, y + h - 24, fitText(sub, w - 70 - 100), rgbm(0.75, 0.75, 0.78, alpha))
+    textAt(textX, y + h - 30, fitText(sub, w - 82 - 110), rgbm(0.75, 0.75, 0.78, alpha))
 end
 
 -- Proyección propia (conocemos la cámara exacta que estamos poniendo)
@@ -681,7 +794,7 @@ local function project(pt, w, h)
     local up = vec3(look.y * right.z - look.z * right.y, look.z * right.x - look.x * right.z, look.x * right.y - look.y * right.x)
     local v = pt - m.pos
     local z = v.x * look.x + v.y * look.y + v.z * look.z
-    if z < 1 then return nil end
+    if z < 4 then return nil end
     local x = v.x * right.x + v.y * right.y + v.z * right.z
     local y = v.x * up.x + v.y * up.y + v.z * up.z
     local tf = math.tan(math.rad(m.fov * 0.5))
@@ -691,6 +804,9 @@ end
 
 local lineOk = true
 local function segment(a, b, color, thick)
+    -- puntos cerca del plano de la cámara se proyectan a coordenadas enormes: se descartan
+    local lim = 5000
+    if math.abs(a.x) > lim or math.abs(a.y) > lim or math.abs(b.x) > lim or math.abs(b.y) > lim then return end
     if lineOk then
         local ok = pcall(function() ui.drawLine(a, b, color, thick) end)
         if ok then return end
@@ -698,6 +814,43 @@ local function segment(a, b, color, thick)
         log("ui.drawLine no disponible: se dibuja el trazo con puntos")
     end
     ui.drawCircleFilled(a, thick * 0.5, color, 8)
+end
+
+-- Trazo del circuito: contorno tenue, trazo rojo recorrido y punto blanco en la cabeza
+local function drawMapTrail(w, h, alpha)
+    if not (intro.path and intro.mapCam) then return end
+    local pts = intro.path.pts
+    local n = #pts
+    local progress = intro.mapProgress or 0
+    local upto = progress * (n - 1)
+    local screenPts = {}
+    for i = 1, n do screenPts[i] = project(pts[i], w, h) end
+    -- circuito completo, tenue, como guía
+    for i = 2, n do
+        local a, b = screenPts[i - 1], screenPts[i]
+        if a and b then segment(a, b, rgbm(1, 1, 1, 0.25 * alpha), 4) end
+    end
+    -- trazo ya recorrido en rojo
+    local last = math.floor(upto) + 1
+    for i = 2, math.min(n, last) do
+        local a, b = screenPts[i - 1], screenPts[i]
+        if a and b then segment(a, b, rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 7) end
+    end
+    -- cabeza: punto blanco con halo
+    local i0 = math.min(n - 1, math.floor(upto) + 1)
+    local frac = upto - math.floor(upto)
+    local a, b = screenPts[i0], screenPts[math.min(n, i0 + 1)]
+    local done = progress >= 0.999
+    if a and b then
+        local head = vec2(a.x + (b.x - a.x) * frac, a.y + (b.y - a.y) * frac)
+        if last > 1 then segment(a, head, rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 7) end
+        local pulse = 0.75 + 0.25 * math.sin(sim.currentSessionTime / 120)
+        ui.drawCircleFilled(head, done and 9 or 16 * pulse, rgbm(1, 0.25, 0.2, 0.35 * alpha), 20)
+        ui.drawCircleFilled(head, done and 6 or 8, rgbm(1, 1, 1, alpha), 16)
+    end
+    -- línea de meta
+    local s0 = screenPts[1]
+    if s0 then ui.drawCircleFilled(s0, 6, rgbm(1, 1, 1, alpha), 12) end
 end
 
 local function drawStageFly(w, h, t, alpha)
@@ -714,46 +867,7 @@ local function drawStageFly(w, h, t, alpha)
     textCentered(w * 0.5, y0 + 14, fitText(title, boxW - 40), rgbm(1, 1, 1, alpha))
     ui.popFont()
 
-    -- mapa: un punto recorre el circuito y deja el trazo en rojo
-    if intro.path and intro.mapCam then
-        local pts = intro.path.pts
-        local n = #pts
-        local tracePhase = math.max(2, intro.fly - OVERVIEW_HOLD)
-        local progress = clamp01((t * intro.fly) / tracePhase)
-        progress = easeInOut(progress)
-        local upto = progress * (n - 1)
-        local prev = nil
-        local screenPts = {}
-        for i = 1, n do
-            screenPts[i] = project(pts[i], w, h)
-        end
-        -- circuito completo, tenue, como guía
-        for i = 2, n do
-            local a, b = screenPts[i - 1], screenPts[i]
-            if a and b then segment(a, b, rgbm(1, 1, 1, 0.22 * alpha), 4) end
-        end
-        -- trazo ya recorrido en rojo
-        local last = math.floor(upto) + 1
-        for i = 2, math.min(n, last) do
-            local a, b = screenPts[i - 1], screenPts[i]
-            if a and b then segment(a, b, rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 7) end
-        end
-        -- cabeza: punto blanco con halo
-        local i0 = math.min(n - 1, math.floor(upto) + 1)
-        local frac = upto - math.floor(upto)
-        local a, b = screenPts[i0], screenPts[math.min(n, i0 + 1)]
-        if a and b then
-            local head = vec2(a.x + (b.x - a.x) * frac, a.y + (b.y - a.y) * frac)
-            if last > 1 then segment(a, head, rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha), 7) end
-            local done = progress >= 0.999
-            local pulse = 0.75 + 0.25 * math.sin(sim.currentSessionTime / 120)
-            ui.drawCircleFilled(head, done and 9 or 16 * pulse, rgbm(1, 0.25, 0.2, 0.35 * alpha), 20)
-            ui.drawCircleFilled(head, done and 6 or 8, rgbm(1, 1, 1, alpha), 16)
-        end
-        -- línea de meta
-        local s0 = screenPts[1]
-        if s0 then ui.drawCircleFilled(s0, 5, rgbm(1, 1, 1, alpha), 12) end
-    end
+    drawMapTrail(w, h, 1)
 
     ui.pushFont(ui.Font.Title)
     local pulse = 0.65 + 0.35 * math.sin(sim.currentSessionTime / 220)
@@ -776,7 +890,7 @@ end
 local function drawStageGrid(w, h, t, alpha)
     local list = intro.gridList
     ui.pushFont(ui.Font.Huge)
-    textCentered(w * 0.5, h * 0.11, "PARRILLA DE PARTIDA", rgbm(1, 1, 1, alpha))
+    textCentered(w * 0.5, h * 0.105, "PARRILLA DE PARTIDA", rgbm(1, 1, 1, alpha))
     ui.popFont()
     if #list == 0 then
         ui.pushFont(ui.Font.Title)
@@ -784,36 +898,25 @@ local function drawStageGrid(w, h, t, alpha)
         ui.popFont()
         return
     end
-    local rowsTotal, pages = gridPages()
-    local page = math.min(pages - 1, math.floor(t * pages))
-    local cardW = math.min(430, w * 0.30)
-    local cardH = 64
-    local gap = 12
-    local firstRow = page * PER_PAGE + 1
-    local lastRow = math.min(rowsTotal, firstRow + PER_PAGE - 1)
-    local pageT = (t * pages) - page
-    local pageAlpha = alpha * clamp01(math.min(pageT * 6, (1 - pageT) * 6))
-    local baseY = h * 0.885 - cardH           -- la fila más adelantada abajo, como se ve en cámara
-    local ref = intro.gridRef
-    for row = firstRow, lastRow do
-        local i = row - firstRow
-        local y = baseY - i * (cardH + gap)
-        local a, b = list[row * 2 - 1], list[row * 2]
-        local slide = (1 - clamp01(pageT * 5 - i * 0.3)) * 60
-        local leftCar, rightCar
-        if a and b then
-            if gridSide(a, ref) > gridSide(b, ref) then rightCar, leftCar = a, b else rightCar, leftCar = b, a end
-        elseif a then
-            if gridSide(a, ref) >= 0 then rightCar = a else leftCar = a end
-        end
-        if leftCar then drawGridCard(w * 0.03 - slide, y, cardW, cardH, leftCar, pageAlpha) end
-        if rightCar then drawGridCard(w - w * 0.03 - cardW + slide, y, cardW, cardH, rightCar, pageAlpha) end
+    local k, tau = currentCar(t)
+    if k == 0 then return end
+    local g = list[k]
+    -- la tarjeta entra y sale en cada auto
+    local cardAlpha = alpha * clamp01(math.min(tau / 0.12, (1 - tau) / 0.12))
+    local cardW = math.min(560, w * 0.36)
+    local cardH = 104
+    local y = h * 0.5 - cardH * 0.5
+    local slide = (1 - clamp01(tau / 0.18)) * 50
+    local onRight = gridSide(g, intro.gridRef) >= 0
+    if onRight then
+        drawGridCard(w - w * 0.04 - cardW + slide, y, cardW, cardH, g, cardAlpha)
+    else
+        drawGridCard(w * 0.04 - slide, y, cardW, cardH, g, cardAlpha)
     end
-    if pages > 1 then
-        ui.pushFont(ui.Font.Main)
-        textCentered(w * 0.5, h * 0.91, string.format("%d / %d", page + 1, pages), rgbm(0.8, 0.8, 0.82, alpha))
-        ui.popFont()
-    end
+    -- contador discreto
+    ui.pushFont(ui.Font.Main)
+    textCentered(w * 0.5, h * 0.5 + 300, string.format("%d / %d", k, #list), rgbm(0.8, 0.8, 0.82, alpha))
+    ui.popFont()
 end
 
 local function drawStageStand(w, h, t, alpha)
@@ -878,13 +981,27 @@ function script.drawUI()
         local stageLen = (stage == 1) and intro.fly or (stage == 2 and intro.grid or intro.stand)
         local sinceStart = e - stageStart
         local untilEnd = stageStart + stageLen - e
-        local alpha = clamp01(math.min(sinceStart / 0.8, untilEnd / 0.8))
+        local alpha, black
+        if stage == 1 then
+            -- mapa: entra desde negro y sale sin corte (la cámara baja a la grilla)
+            alpha = clamp01(math.min(sinceStart / 0.8, untilEnd / 0.8))
+            black = 1 - clamp01(sinceStart / 0.8)
+        elseif stage == 2 then
+            -- grilla: el trazo del mapa se desvanece mientras la cámara desciende; las tarjetas entran después
+            alpha = clamp01(math.min((sinceStart - 1.4) / 0.8, untilEnd / 0.8))
+            black = 1 - clamp01(untilEnd / 0.8)
+            if sinceStart < 1.8 and intro.path and intro.mapCam then
+                drawMapTrail(w, h, 1 - clamp01(sinceStart / 1.8))
+            end
+        else
+            alpha = clamp01(math.min(sinceStart / 0.8, untilEnd / 0.8))
+            black = 1 - alpha
+        end
 
         if stage == 1 then drawStageFly(w, h, t, alpha)
         elseif stage == 2 then drawStageGrid(w, h, t, alpha)
         else drawStageStand(w, h, t, alpha) end
 
-        local black = 1 - alpha
         if black > 0 then ui.drawRectFilled(vec2(0, 0), vec2(w, h), rgbm(0, 0, 0, black * 0.9)) end
     end)
     if not ok then log("ERROR dibujando intro: " .. tostring(err)) end
@@ -946,7 +1063,7 @@ local function drawAdminPanel()
             store.title = trim(ui_state.title)
             store.standings = ui_state.standings
             intro.done = false
-            startIntro(46, true)
+            startIntro(INTRO_DURATION + INTRO_END_MARGIN, true)
         end
         ui.sameLine()
         if ui.button("Cancelar intro de esta carrera") then
