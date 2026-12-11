@@ -277,6 +277,15 @@ local function endIntro(reason)
     releaseCamera()
 end
 
+-- Segundos que faltan para la largada (con respaldo por si timeToSessionStart no viene informado)
+local function remainingToStart()
+    local r = (sim.timeToSessionStart or 0) / 1000
+    if r > 0 then return r end
+    local ct = sim.currentSessionTime or 0
+    if ct < 0 then return -ct / 1000 end
+    return 0
+end
+
 local OVERVIEW_HOLD, PULL_BACK
 local INTRO_DURATION, INTRO_END_MARGIN = 40, 10
 local samplePath, calibrateHandedness
@@ -340,6 +349,18 @@ end
 
 startIntroFn = startIntro
 
+-- Arranque real coordinado: el admin que ya mandó los datos dispara la intro en todos los clientes,
+-- aunque alguno tenga mal la bandera "activa" o no haya detectado el momento
+local introStartEvent = ac.OnlineEvent({
+    key = ac.StructItem.key("MGE Intro Start"),
+    seconds = ac.StructItem.float(),
+}, function(sender, message)
+    if sim.raceSessionType ~= ac.SessionType.Race or intro.running or introCancelled then return end
+    log("Arranque de intro pedido por " .. sender:driverName() .. " (" .. tostring(message.seconds) .. " s)")
+    local r = remainingToStart()
+    if r > 12 then startIntro(r, false) else startIntro(message.seconds, true) end
+end, ac.SharedNamespace.ServerScript)
+
 -- Prueba para todos: primero reenvía título y tabla, y recién después dispara la intro de prueba
 local function testIntroForAll()
     broadcastChampionship()
@@ -353,7 +374,7 @@ end
 
 local function elapsed()
     if intro.test then return intro.testT end
-    return intro.startRem - (sim.timeToSessionStart or 0) / 1000
+    return intro.startRem - remainingToStart()
 end
 
 -- ===== Cámara =====
@@ -649,6 +670,7 @@ end
 local championshipActiveLogged = false
 
 local uptime, lastToggleAt = 0, -10
+local diagTimer = 0
 function script.update(dt)
     uptime = uptime + dt
     -- cola de envíos
@@ -679,7 +701,7 @@ function script.update(dt)
 
     -- Disparo automático: solo en carrera, solo si la fecha es de campeonato
     if stype == ac.SessionType.Race and not intro.test then
-        local rem = (sim.timeToSessionStart or 0) / 1000
+        local rem = remainingToStart()
         if armedAdmin and not resentThisRace and rem > 20 and rem <= introStartSeconds + 8 then
             resentThisRace = true
             broadcastChampionship()          -- los que llegaron tarde reciben título y tabla
@@ -687,8 +709,20 @@ function script.update(dt)
         if store.active == 1 and not intro.running and not intro.done and not introCancelled
             and rem > 0 and rem <= introStartSeconds then
             if not (sim.isReplayActive or sim.isInMainMenu) then
+                if armedAdmin then
+                    -- avisa a todos (el eco no llega al que envía: arranca la suya directamente)
+                    pcall(function() introStartEvent({ seconds = rem }) end)
+                end
                 startIntro(rem, false)
             end
+        end
+        -- diagnóstico: una línea cada 5 s antes de largar, para ver por qué no arranca si pasa
+        diagTimer = diagTimer + dt
+        if diagTimer >= 5 and rem > 0 and rem < introStartSeconds + 15 then
+            diagTimer = 0
+            log(string.format("Auto: faltan %.0f s | activa=%s | corriendo=%s | ya_hecha=%s | cancelada=%s | admin=%s",
+                rem, tostring(store.active == 1), tostring(intro.running), tostring(intro.done),
+                tostring(introCancelled), tostring(armedAdmin)))
         end
     end
 
