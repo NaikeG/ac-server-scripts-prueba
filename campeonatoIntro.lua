@@ -891,7 +891,8 @@ local function segment(a, b, color, thick)
 end
 
 -- Trazo del circuito: contorno tenue, trazo rojo recorrido y punto blanco en la cabeza
-local MAP_REVERSE = true   -- invertir el sentido del recorrido en el mapa (poner false si algún circuito sale al revés)
+local MAP_REVERSE = false  -- invertir el orden del recorrido en el mapa
+local MAP_MIRROR = true    -- espejar el mapa horizontalmente (el dibujo salía al revés; false si algún circuito sale mal)
 -- Mapa 2D propio: el circuito visto desde arriba (x derecha, z arriba), independiente de la cámara 3D
 local function drawMapTrail(w, h, alpha)
     if not intro.path then return end
@@ -916,7 +917,7 @@ local function drawMapTrail(w, h, alpha)
     local mx, mz = (x0 + x1) * 0.5, (z0 + z1) * 0.5
     local sp = {}
     for i = 1, n do
-        sp[i] = vec2(cx + (pts[i].x - mx) * scale, cy - (pts[i].z - mz) * scale)
+        sp[i] = vec2(cx + (pts[i].x - mx) * scale * (MAP_MIRROR and -1 or 1), cy - (pts[i].z - mz) * scale)
     end
     -- el recorrido del mapa va en el sentido contrario al de la lista de puntos (así coincide con el sentido real de carrera)
     if MAP_REVERSE then
