@@ -34,6 +34,7 @@ local introStartSeconds = 50   -- 10 s después del cambio qualy->carrera (esper
 local adminFlag = ui.OnlineExtraFlags.Admin
 local armedAdmin = false        -- true si ESTE cliente mandó datos (reenvía antes de la carrera)
 local resentThisRace = false
+local timesResent = false      -- ya reenvié mi tiempo de clasificación para esta carrera
 
 -- ===== Utilidades =====
 local function trim(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
@@ -172,11 +173,15 @@ end, ac.SharedNamespace.ServerScript)
 
 -- Cola de envíos espaciados (varios eventos en el mismo cuadro pueden perderse)
 local sendQueue = {}
-local function queueSend(delay, fn) sendQueue[#sendQueue + 1] = { t = delay, fn = fn } end
+local function queueSend(delay, fn, keep) sendQueue[#sendQueue + 1] = { t = delay, fn = fn, keep = keep } end
 
 local function broadcastChampionship()
     armedAdmin = true
-    sendQueue = {}          -- descarta envíos viejos pendientes: solo vale el dato más reciente
+    do                      -- descarta envíos viejos pendientes: solo vale el dato más reciente
+        local kept = {}
+        for _, it in ipairs(sendQueue) do if it.keep then kept[#kept + 1] = it end end
+        sendQueue = kept
+    end
     local title = clipBytes(trim(store.title), 90)
     local active = store.active == 1
     local text = normalizeStandings(store.standings)
@@ -231,15 +236,61 @@ local function buildGrid()
             list[#list + 1] = { name = name, carName = carName, brand = brand, time = qt, idx = c.index, racePos = rp }
         end
     end
-    -- Orden de la grilla: SIEMPRE por tiempo de clasificación (la pole es el más rápido).
-    -- racePosition antes de largar no es confiable, solo desempata a los que no tienen tiempo.
-    table.sort(list, function(a, b)
-        if a.time and b.time and a.time ~= b.time then return a.time < b.time end
-        if a.time and not b.time then return true end
-        if b.time and not a.time then return false end
-        if a.racePos ~= b.racePos and a.racePos > 0 and b.racePos > 0 then return a.racePos < b.racePos end
-        return a.idx < b.idx
+    -- Orden por tiempo de clasificación (respaldo y para comparar)
+    local function byTime(x, y)
+        if x.time and y.time and x.time ~= y.time then return x.time < y.time end
+        if x.time and not y.time then return true end
+        if y.time and not x.time then return false end
+        if x.racePos ~= y.racePos and x.racePos > 0 and y.racePos > 0 then return x.racePos < y.racePos end
+        return x.idx < y.idx
+    end
+    table.sort(list, byTime)
+    local timeOrder = {}
+    for i, g in ipairs(list) do timeOrder[i] = g.name end
+
+    -- Orden REAL de la parrilla: cómo están puestos los autos en la pista (el servidor ya los acomodó según
+    -- la clasificación). Así la presentación coincide siempre con lo que se ve, aunque a algún cliente le falte un tiempo.
+    local okPhys = pcall(function()
+        if #list < 2 then error("pocos autos") end
+        local fx, fz, n = 0, 0, 0
+        local px, pz = {}, {}
+        for _, g in ipairs(list) do
+            local c = ac.getCar(g.idx)
+            local look = c.look
+            local l = math.sqrt(look.x * look.x + look.z * look.z)
+            if l > 0.01 then fx = fx + look.x / l; fz = fz + look.z / l; n = n + 1 end
+            px[#px + 1] = c.position.x; pz[#pz + 1] = c.position.z
+        end
+        if n == 0 then error("sin dirección") end
+        local fl = math.sqrt(fx * fx + fz * fz)
+        if fl < 0.5 then error("autos mirando a lados distintos") end
+        fx, fz = fx / fl, fz / fl
+        -- los que están lejos del grupo (boxes, etc.) no cuentan como parrilla: van al final, por tiempo
+        table.sort(px); table.sort(pz)
+        local mx, mz = px[math.ceil(#px / 2)], pz[math.ceil(#pz / 2)]
+        local onGrid, off = {}, {}
+        for _, g in ipairs(list) do
+            local c = ac.getCar(g.idx)
+            local dx, dz = c.position.x - mx, c.position.z - mz
+            g.proj = c.position.x * fx + c.position.z * fz
+            if math.sqrt(dx * dx + dz * dz) <= 300 then onGrid[#onGrid + 1] = g else off[#off + 1] = g end
+        end
+        if #onGrid < 2 then error("parrilla no detectada") end
+        table.sort(onGrid, function(x, y) return x.proj > y.proj end)   -- el más adelantado es la pole
+        table.sort(off, byTime)
+        local out = {}
+        for _, g in ipairs(onGrid) do out[#out + 1] = g end
+        for _, g in ipairs(off) do out[#out + 1] = g end
+        list = out
     end)
+    if not okPhys then log("Grilla: no se pudo leer el orden físico, se usa el de tiempos") end
+    local parts, differs = {}, false
+    for i, g in ipairs(list) do
+        if timeOrder[i] ~= g.name then differs = true end
+        parts[#parts + 1] = string.format("%d %s (%s)", i, g.name, g.time and formatTime(g.time) or "sin tiempo")
+    end
+    log("Grilla " .. (okPhys and "(orden físico)" or "(orden por tiempo)") .. (differs and " [DIFIERE del orden por tiempos]" or "") ..
+        ": " .. table.concat(parts, " | "))
     for i, g in ipairs(list) do g.pos = i end
     return list
 end
@@ -271,7 +322,10 @@ local function releaseCamera()
 end
 
 local function endIntro(reason)
-    if intro.running then log("Intro terminada (" .. tostring(reason) .. ")") end
+    if intro.running then
+        log(string.format("Intro terminada (%s) | faltaban %.2f s para la largada | duró %.1f s | hora PC %s",
+            tostring(reason), (sim.timeToSessionStart or 0) / 1000, intro.testT or 0, tostring(os.date("%H:%M:%S"))))
+    end
     intro.running = false
     intro.test = false
     releaseCamera()
@@ -350,8 +404,8 @@ local function startIntro(remainingSeconds, isTest)
         intro.path = nil
         log("No se pudo leer el trazado del circuito (" .. tostring(errPath) .. "): se omite el mapa")
     end
-    log(string.format("Intro iniciada: %.0f s (mapa %.0f / grilla %.0f / tabla %.0f), %d autos en grilla, %d en tabla",
-        avail, intro.fly, intro.grid, intro.stand, #intro.gridList, #intro.standRows))
+    log(string.format("Intro iniciada: %.0f s (mapa %.0f / grilla %.0f / tabla %.0f), %d autos en grilla, %d en tabla | faltaban %.2f s para la largada | hora PC %s",
+        avail, intro.fly, intro.grid, intro.stand, #intro.gridList, #intro.standRows, remainingSeconds, tostring(os.date("%H:%M:%S"))))
     local cam, err = ac.grabCamera("MGE intro de campeonato")
     if cam then
         intro.cam = cam
@@ -733,6 +787,7 @@ function script.update(dt)
         intro.done = false
         introCancelled = false
         resentThisRace = false
+        timesResent = false
         intro.lastSessionType = stype
         if intro.running and not intro.test then endIntro("cambió la sesión") end
     end
@@ -742,6 +797,14 @@ function script.update(dt)
     -- Disparo automático: solo en carrera, solo si la fecha es de campeonato
     if stype == ac.SessionType.Race and not intro.test then
         local rem = remainingToStart()
+        -- cada cliente reenvía su tiempo de clasificación antes de la intro (los que entraron tarde no lo recibieron)
+        if not timesResent and rem > 0 and rem <= introStartSeconds + 25 then
+            timesResent = true
+            local mine = qualiTimes[car:driverName()]
+            if mine and mine > 0 then
+                queueSend(1 + (car.index or 0) * 0.35, function() qualiTimeEvent({ timeMs = mine }) end, true)
+            end
+        end
         if armedAdmin and not resentThisRace and rem > 20 and rem <= introStartSeconds + 8 then
             resentThisRace = true
             broadcastChampionship()          -- los que llegaron tarde reciben título y tabla
@@ -867,8 +930,8 @@ local function drawGridCard(x, y, w, h, g, alpha)
         ui.popFont()
     end
     if g.time and intro.fastest then
-        local isFastest = (g.time <= intro.fastest)
-        local gapText = isFastest and "POLE" or formatGap(g.time - intro.fastest)
+        local isFastest = (g.pos == 1)
+        local gapText = isFastest and "POLE" or formatGap(math.max(0, g.time - intro.fastest))
         local col = isFastest and rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha) or rgbm(0.82, 0.82, 0.86, alpha)
         if not raceText(gapText, 26 * sc, x + w - 16, y + h - 40 * sc, col, true) then
             ui.pushFont(ui.Font.Title)
