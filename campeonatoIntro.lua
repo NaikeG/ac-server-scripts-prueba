@@ -30,7 +30,7 @@ local store = ac.storage({
     standings = "",
 }, "mgeChampIntro")
 
-local introStartSeconds = 50 -- [[VOICE_START]]   -- 10 s después del cambio qualy->carrera (espera de 60 s)
+local introStartSeconds = 50   -- 10 s después del cambio qualy->carrera (espera de 60 s)
 local adminFlag = ui.OnlineExtraFlags.Admin
 local armedAdmin = false        -- true si ESTE cliente mandó datos (reenvía antes de la carrera)
 local resentThisRace = false
@@ -216,7 +216,7 @@ local function carInfo(i)
     return name, brand
 end
 
-local function buildGrid(preparing)
+local function buildGrid()
     local list = {}
     for _, c in ac.iterateCars() do
         local ok = false
@@ -250,7 +250,7 @@ local function buildGrid(preparing)
 
     -- Orden REAL de la parrilla: cómo están puestos los autos en la pista (el servidor ya los acomodó según
     -- la clasificación). Así la presentación coincide siempre con lo que se ve, aunque a algún cliente le falte un tiempo.
-    local okPhys = not preparing and pcall(function()
+    local okPhys = pcall(function()
         if #list < 2 then error("pocos autos") end
         local fx, fz, n = 0, 0, 0
         local px, pz = {}, {}
@@ -283,14 +283,14 @@ local function buildGrid(preparing)
         for _, g in ipairs(off) do out[#out + 1] = g end
         list = out
     end)
-    if not preparing and not okPhys then log("Grilla: no se pudo leer el orden físico, se usa el de tiempos") end
+    if not okPhys then log("Grilla: no se pudo leer el orden físico, se usa el de tiempos") end
     local parts, differs = {}, false
     for i, g in ipairs(list) do
         if timeOrder[i] ~= g.name then differs = true end
         parts[#parts + 1] = string.format("%d %s (%s)", i, g.name, g.time and formatTime(g.time) or "sin tiempo")
     end
-    if not preparing then log("Grilla " .. (okPhys and "(orden físico)" or "(orden por tiempo)") .. (differs and " [DIFIERE del orden por tiempos]" or "") ..
-        ": " .. table.concat(parts, " | ")) end
+    log("Grilla " .. (okPhys and "(orden físico)" or "(orden por tiempo)") .. (differs and " [DIFIERE del orden por tiempos]" or "") ..
+        ": " .. table.concat(parts, " | "))
     for i, g in ipairs(list) do g.pos = i end
     return list
 end
@@ -305,81 +305,6 @@ local intro = {
     pathOk = true, lastStage = 0,
     lastSessionType = -1, done = false,
 }
-
-
--- RUBDRISTUDIO V0.8: MP3 HTTPS; no acceso a archivos locales ni clave ElevenLabs en LUA.
-local voiceConfig = {["token"]="8z0Vvv2TNGTGCsGX1ziDITwgtF1c_YaORWaN06Yt5sc",["url"]="",["voices"]={["JUANCA"]="DqD6qvo0iQRNe14t9qxU",["EMA"]="gRVZEBQuscYobkuhCfV3"},["text"]="Bienvenidos a M G E Server Argentina.",["default"]="EMA"}
-local voiceStore = ac.storage({voice=voiceConfig.default or 'EMA',volume='0.85'},'rubdriIntroVoice08')
-local voicePlayer,voiceCue,voiceStatus=nil,nil,'Esperando configuración HTTPS'
-local voiceTick=0
-local warmed={}
-local testURL='https://raw.githubusercontent.com/NaikeG/ac-server-scripts-prueba/refs/heads/main/beep.mp3'
-local ranks={'Primero','Segundo','Tercero','Cuarto','Quinto','Sexto','Séptimo','Octavo','Noveno','Décimo','Undécimo','Duodécimo','Decimotercero','Decimocuarto','Decimoquinto','Decimosexto','Decimoséptimo','Decimoctavo','Decimonoveno','Vigésimo'}
-local function rankText(i) return ranks[i] or ('Puesto '..i) end
-local function nameText(g) return trim(g.name):sub(1,150)..'.' end
-local function hex(s) return (s:gsub('.',function(c) return string.format('%02x',c:byte()) end)) end
-local function clipURL(vid,text)
-    local base=tostring(voiceConfig.url or ''):gsub('/+$','')
-    if not base:match('^https://') or not voiceConfig.token or not vid or #text>500 then return nil end
-    return base..'/audio/'..voiceConfig.token..'/'..vid..'/'..hex(text)..'.mp3'
-end
-local function warm(vid,text)
-    local url=clipURL(vid,text)
-    if not url or warmed[url] or not web or type(web.get)~='function' then return end
-    warmed[url]=true
-    local ok=pcall(function() web.get(url,function(err,res)
-        local status=res and tonumber(res.status) or 0
-        if err or status~=200 then voiceStatus='Preparación HTTPS: HTTP '..status; log(voiceStatus) end
-    end) end)
-    if not ok then voiceStatus='Precarga web no disponible; se usa reproductor HTTPS'; log(voiceStatus) end
-end
-local function introText(title) return (voiceConfig.text or 'Bienvenidos a una nueva fecha.')..' '..trim(title)..'. La clasificación nos ha entregado la siguiente grilla de largada.' end
-local function prepareVoices(grid,title)
-    local vid=(voiceConfig.voices or {})[voiceStore.voice]
-    if not vid then return end
-    warm(vid,introText(title))
-    for i,g in ipairs(grid) do if i<=40 and trim(g.name)~='' then warm(vid,rankText(i)..'.'); warm(vid,nameText(g)) end end
-end
-local function pumpVoice() end
-local function stopVoice()
-    if voicePlayer then pcall(function() voicePlayer:pause() end) end
-    voicePlayer,voiceCue=nil,nil
-end
-local function playVoice(url,cue)
-    if voiceCue==cue then return end
-    stopVoice(); voiceCue=cue
-    if not url then voiceStatus='Falta VOICE_BASE_URL HTTPS'; log(voiceStatus); return end
-    local ok,err=pcall(function()
-        voicePlayer=ui.MediaPlayer(); voicePlayer:setAutoPlay(false); voicePlayer:setSource(url)
-        voicePlayer:setVolume(math.max(0,math.min(1,tonumber(voiceStore.volume) or 0.85))); voicePlayer:play()
-    end)
-    voiceStatus=ok and ('Reproductor solicitado: '..cue) or ('Error de reproductor: '..cue)
-    log(voiceStatus)
-end
-local function getVoicePlan(grid,title,hasStand)
-    local vid=(voiceConfig.voices or {})[voiceStore.voice]
-    if not vid or #grid==0 or #grid>40 or not clipURL(vid,introText(title)) then return nil end
-    local p={vid=vid,fly=16,slot=7,missing=0,introText=introText(title)}
-    p.total=p.fly+3+#grid*p.slot+4.5*math.ceil(#grid/12)+(hasStand and 7 or 0)
-    return p
-end
-local function updateVoice(e,stage,t)
-    local p=intro.voicePlan; if not p then return end
-    if stage==1 then
-        if e<1 then playVoice(clipURL(p.vid,p.introText),'bienvenida') elseif e>=p.fly-0.5 then stopVoice() end
-    elseif stage==2 then
-        local ts=t*intro.grid-intro.trans
-        if ts<0 then stopVoice(); return end
-        local k=math.floor(ts/intro.slot)+1; local g=intro.gridList[k]
-        if not g then stopVoice(); return end
-        local offset=ts-(k-1)*intro.slot
-        if offset<2.2 then
-            if offset<0.7 or voiceCue=='puesto '..k then playVoice(clipURL(p.vid,rankText(k)..'.'),'puesto '..k) else stopVoice() end
-        elseif offset<6.7 then
-            if offset<2.9 or voiceCue=='piloto '..k then playVoice(clipURL(p.vid,nameText(g)),'piloto '..k) else stopVoice() end
-        else stopVoice() end
-    else stopVoice() end
-end
 
 local function stageAt(e)
     if e < intro.fly then return 1, e / intro.fly end
@@ -401,8 +326,6 @@ local function endIntro(reason)
         log(string.format("Intro terminada (%s) | faltaban %.2f s para la largada | duró %.1f s | hora PC %s",
             tostring(reason), (sim.timeToSessionStart or 0) / 1000, intro.testT or 0, tostring(os.date("%H:%M:%S"))))
     end
-    stopVoice()
-    intro.voicePlan = nil
     intro.running = false
     intro.test = false
     releaseCamera()
@@ -424,18 +347,7 @@ local samplePath, calibrateHandedness
 local function startIntro(remainingSeconds, isTest)
     if intro.running then return end
     -- La intro dura INTRO_DURATION s y termina INTRO_END_MARGIN s antes de la largada
-    local preparedGrid = buildGrid()
-    local preparedStand = parseStandings(store.standings)
-    prepareVoices(preparedGrid,store.title); pumpVoice()
-    local plan = getVoicePlan(preparedGrid, store.title, #preparedStand>0)
-    if plan and remainingSeconds-INTRO_END_MARGIN < plan.total and not isTest then
-        voiceStatus = "Espera insuficiente: se necesitan " .. math.ceil(plan.total+INTRO_END_MARGIN) .. " segundos"
-        log(voiceStatus); plan = nil
-    end
-    stopVoice(); intro.voicePlan = plan
-    if plan then voiceStatus = "Locución HTTPS activa" else log("Locución no disponible o espera insuficiente: "..voiceStatus) end
-    local avail = plan and plan.total or math.min(INTRO_DURATION, remainingSeconds - INTRO_END_MARGIN)
-    if isTest and plan then remainingSeconds = avail + INTRO_END_MARGIN end
+    local avail = math.min(INTRO_DURATION, remainingSeconds - INTRO_END_MARGIN)
     if avail < 12 then
         log("No hay tiempo suficiente para la intro (" .. string.format("%.1f", remainingSeconds) .. " s)")
         intro.done = true
@@ -446,18 +358,18 @@ local function startIntro(remainingSeconds, isTest)
     intro.startRem = remainingSeconds
     intro.testT = 0
     intro.total = avail
-    intro.fly = plan and plan.fly or math.max(13, avail * 0.32)
-    intro.gridList = preparedGrid
+    intro.fly = math.max(13, avail * 0.32)
+    intro.gridList = buildGrid()
     local n = #intro.gridList
     local trans = 3.0                                  -- descenso desde el mapa hasta el primer auto
-    intro.standRows = preparedStand
+    intro.standRows = parseStandings(store.standings)
     local hasStand = #intro.standRows > 0              -- sin pilotos cargados no hay tabla de campeonato
-    local tableMin = hasStand and (plan and 7 or (avail * 0.15)) or 0
+    local tableMin = hasStand and (avail * 0.15) or 0
     local gridMax = avail - intro.fly - tableMin
     if n > 0 then
         local summary = 4.5 * math.ceil(n / SUMMARY_PER_PAGE)   -- paneles con la grilla completa al final (uno por página)
         local slot = math.min(3.6, (gridMax - trans - summary) / n)
-        intro.slot = plan and plan.slot or math.max(0.6, slot)
+        intro.slot = math.max(0.6, slot)
         intro.trans = trans
         intro.summary = summary
         intro.grid = trans + n * intro.slot + summary
@@ -476,7 +388,6 @@ local function startIntro(remainingSeconds, isTest)
         end
         intro.total = intro.fly + intro.grid
     end
-    if not isTest then intro.total = math.min(intro.total, remainingSeconds - INTRO_END_MARGIN) end
     intro.fastest = nil
     for _, g in ipairs(intro.gridList) do
         if g.time and (not intro.fastest or g.time < intro.fastest) then intro.fastest = g.time end
@@ -516,7 +427,7 @@ local introStartEvent = ac.OnlineEvent({
     if sim.raceSessionType ~= ac.SessionType.Race or intro.running or introCancelled then return end
     log("Arranque de intro pedido por " .. sender:driverName() .. " (" .. tostring(message.seconds) .. " s)")
     local r = remainingToStart()
-    if r > 22 and not intro.done then startIntro(r, false) end
+    if r > 12 then startIntro(r, false) else startIntro(message.seconds, true) end
 end, ac.SharedNamespace.ServerScript)
 
 -- Prueba para todos: primero reenvía título y tabla, y recién después dispara la intro de prueba
@@ -853,7 +764,6 @@ end
 local championshipActiveLogged = false
 
 local uptime, lastToggleAt = 0, -10
-local raceEnteredAt = -100
 local diagTimer = 0
 function script.update(dt)
     uptime = uptime + dt
@@ -879,19 +789,10 @@ function script.update(dt)
         resentThisRace = false
         timesResent = false
         intro.lastSessionType = stype
-        if stype == ac.SessionType.Race then raceEnteredAt=uptime end
         if intro.running and not intro.test then endIntro("cambió la sesión") end
     end
 
     if stype == ac.SessionType.Qualify then updateQuali(dt) end
-    voiceTick=voiceTick+dt
-    if voiceTick>=1 then
-        voiceTick=0
-        if store.active==1 and (stype==ac.SessionType.Qualify or (stype==ac.SessionType.Race and not intro.done and remainingToStart()>0)) then
-            prepareVoices(buildGrid(true),store.title)
-        end
-        pumpVoice()
-    end
 
     -- Disparo automático: solo en carrera, solo si la fecha es de campeonato
     if stype == ac.SessionType.Race and not intro.test then
@@ -909,7 +810,7 @@ function script.update(dt)
             broadcastChampionship()          -- los que llegaron tarde reciben título y tabla
         end
         if store.active == 1 and not intro.running and not intro.done and not introCancelled
-            and rem > 22 and rem <= introStartSeconds and uptime-raceEnteredAt>=3 then
+            and rem > 0 and rem <= introStartSeconds then
             if not (sim.isReplayActive or sim.isInMainMenu) then
                 if armedAdmin then
                     -- avisa a todos (el eco no llega al que envía: arranca la suya directamente)
@@ -935,8 +836,6 @@ function script.update(dt)
             endIntro("cancelada por el admin")
         elseif sim.isReplayActive or sim.isInMainMenu then
             endIntro("replay/menú")
-        elseif not intro.test and remainingToStart() <= INTRO_END_MARGIN then
-            endIntro("margen antes de largada")
         elseif e >= intro.total then
             endIntro("fin")
         else
@@ -957,7 +856,6 @@ function script.update(dt)
                     end
                 end)
             end
-            updateVoice(e, stage, t)
             if intro.cam then
                 if stage == 1 then updateCameraFly(t, dt)
                 elseif stage == 2 then updateCameraGrid(t, dt)
@@ -1032,7 +930,7 @@ local function drawGridCard(x, y, w, h, g, alpha)
         ui.popFont()
     end
     if g.time and intro.fastest then
-        local isFastest = (g.time == intro.fastest)
+        local isFastest = (g.pos == 1)
         local gapText = isFastest and "POLE" or formatGap(math.max(0, g.time - intro.fastest))
         local col = isFastest and rgbm(ACCENT.r, ACCENT.g, ACCENT.b, alpha) or rgbm(0.82, 0.82, 0.86, alpha)
         if not raceText(gapText, 26 * sc, x + w - 16, y + h - 40 * sc, col, true) then
@@ -1395,24 +1293,6 @@ end
 local function drawAdminPanel()
     local ok, err = pcall(function()
         if ui_state.title == nil then loadUiState() end
-        ui.text("RUBDRISTUDIO | LOCUTOR V0.8 AUDIO HTTPS (selección local)")
-        if ui.button("JUANCA") then voiceStore.voice="JUANCA" end
-        ui.sameLine()
-        if ui.button("EMA") then voiceStore.voice="EMA" end
-        ui.sameLine()
-        if ui.button("Sin voz") then voiceStore.voice="OFF"; stopVoice(); intro.voicePlan=nil end
-        ui.text("Locutor: "..voiceStore.voice.." | "..voiceStatus)
-        ui.text("Volumen (0 a 1):")
-        voiceStore.volume=ui.inputText("##voiceVolume",tostring(voiceStore.volume))
-        if ui.button("Probar MP3 GitHub") and not intro.running then stopVoice(); playVoice(testURL,'prueba GitHub') end
-        ui.sameLine()
-        if ui.button("Probar voz seleccionada") and not intro.running then
-            stopVoice(); local vid=(voiceConfig.voices or {})[voiceStore.voice]
-            playVoice(clipURL(vid,'Prueba de locución. Bienvenidos a M G E Server Argentina.'),'prueba voz')
-        end
-        if ui.button("Detener voz") then stopVoice(); intro.voicePlan=nil end
-        local gp=getVoicePlan(buildGrid(true),ui_state.title,#parseStandings(ui_state.standings)>0)
-        if gp then ui.text("Espera mínima recomendada: "..math.ceil(gp.total+INTRO_END_MARGIN+10).." s") end
         ui.text("Intro de campeonato (solo con la opción activada)")
         ui_state.active = ui.checkbox("Esta fecha es de CAMPEONATO (hacer la intro)", ui_state.active)
         ui.text("Título (arriba de la intro):")
@@ -1473,11 +1353,7 @@ ac.onOnlineWelcome(function(message, config)
     else
         adminFlag = ui.OnlineExtraFlags.Admin
     end
-    introStartSeconds = config:get("CHAMPIONSHIP", "INTRO_START_SECONDS", introStartSeconds)
-    local base=tostring(config:get("CHAMPIONSHIP", "VOICE_BASE_URL", "") or "")
-    if base:match('^https://') then voiceConfig.url=base end
-    voiceStatus=clipURL((voiceConfig.voices or {})[voiceStore.voice],'Prueba') and 'HTTPS configurado' or 'Falta URL HTTPS o configuración de voz'
-    log('RUBDRISTUDIO V0.8: '..voiceStatus)
+    introStartSeconds = config:get("CHAMPIONSHIP", "INTRO_START_SECONDS", 50)
 
     -- Valores iniciales desde Extra Options (solo si todavía no hay nada guardado)
     local cfgTitle = tostring(config:get("CHAMPIONSHIP", "TITLE", "") or "")
