@@ -30,7 +30,7 @@ local store = ac.storage({
     standings = "",
 }, "mgeChampIntro")
 
-local introStartSeconds = 350 -- [[VOICE_START]]   -- 10 s después del cambio qualy->carrera (espera de 60 s)
+local introStartSeconds = 50 -- [[VOICE_START]]   -- 10 s después del cambio qualy->carrera (espera de 60 s)
 local adminFlag = ui.OnlineExtraFlags.Admin
 local armedAdmin = false        -- true si ESTE cliente mandó datos (reenvía antes de la carrera)
 local resentThisRace = false
@@ -307,111 +307,76 @@ local intro = {
 }
 
 
--- RUBDRISTUDIO V0.7 REAL GRID DIRECTA. La clave no aparece en UI, pero es recuperable del LUA.
-local voiceConfig = {["key"]="sk_021a5e4ca61239dff0e28508f2f607b9296cee568900848d",["voices"]={["JUANCA"]="DqD6qvo0iQRNe14t9qxU",["EMA"]="gRVZEBQuscYobkuhCfV3"},["text"]="Bienvenidos a M G E Server Argentina.",["default"]="EMA"}
-local voiceStore = ac.storage({ voice = voiceConfig.default or 'EMA', volume = '0.85' }, 'rubdriIntroVoice06')
-local voicePlayer, voiceCue, voiceStatus = nil, nil, 'Esperando clasificación'
-local clips, pending, queue, failed = {}, {}, {}, {}
-local inflight, voiceTick, blocked = 0, 0, false
-local ranks = {'Primero','Segundo','Tercero','Cuarto','Quinto','Sexto','Séptimo','Octavo','Noveno','Décimo','Undécimo','Duodécimo','Decimotercero','Decimocuarto','Decimoquinto','Decimosexto','Decimoséptimo','Decimoctavo','Decimonoveno','Vigésimo'}
+-- RUBDRISTUDIO V0.8: MP3 HTTPS; no acceso a archivos locales ni clave ElevenLabs en LUA.
+local voiceConfig = {["token"]="8z0Vvv2TNGTGCsGX1ziDITwgtF1c_YaORWaN06Yt5sc",["url"]="",["voices"]={["JUANCA"]="DqD6qvo0iQRNe14t9qxU",["EMA"]="gRVZEBQuscYobkuhCfV3"},["text"]="Bienvenidos a M G E Server Argentina.",["default"]="EMA"}
+local voiceStore = ac.storage({voice=voiceConfig.default or 'EMA',volume='0.85'},'rubdriIntroVoice08')
+local voicePlayer,voiceCue,voiceStatus=nil,nil,'Esperando configuración HTTPS'
+local voiceTick=0
+local warmed={}
+local testURL='https://raw.githubusercontent.com/NaikeG/ac-server-scripts-prueba/refs/heads/main/beep.mp3'
+local ranks={'Primero','Segundo','Tercero','Cuarto','Quinto','Sexto','Séptimo','Octavo','Noveno','Décimo','Undécimo','Duodécimo','Decimotercero','Decimocuarto','Decimoquinto','Decimosexto','Decimoséptimo','Decimoctavo','Decimonoveno','Vigésimo'}
 local function rankText(i) return ranks[i] or ('Puesto '..i) end
-local function le(n,b) local s='' for i=1,b do s=s..string.char(n%256); n=math.floor(n/256) end return s end
-local function waveHeader(n) return 'RIFF'..le(n+36,4)..'WAVEfmt '..le(16,4)..le(1,2)..le(1,2)..le(24000,4)..le(48000,4)..le(2,2)..le(16,2)..'data'..le(n,4) end
-local function clipId(vid,text) return vid..'\0'..text end
-local cacheReady=false
-local function fileName(id)
-    local a,b=17,29
-    for i=1,#id do local c=id:byte(i); a=(a*131+c)%2147483647; b=(b*137+c)%2147483629 end
-    local dir=ac.getFolder(ac.FolderID.Root)..'/cache/rubdri_intro06'
-    if not cacheReady then
-        io.createDir(dir)
-        local probe=dir..'/write_probe.tmp'
-        io.save(probe,'RUBDRI'); assert(io.fileSize(probe)==6)
-        cacheReady=true
-    end
-    return dir..'/'..string.format('%08x_%08x.wav',a,b)
-end
-local function requestClip(vid,text)
-    if not vid or vid=='' or not voiceConfig.key or voiceConfig.key=='' or blocked then return end
-    if #text>500 then return end
-    if not web or type(web.post)~='function' or not io or type(io.save)~='function' or type(io.createDir)~='function' or not ui.MediaPlayer then
-        voiceStatus='CSP online: red, archivos o reproductor no disponibles'; blocked=true; log(voiceStatus); return
-    end
-    local id=clipId(vid,text)
-    if clips[id] or pending[id] or failed[id] then return end
-    local ok,path=pcall(fileName,id)
-    if not ok then voiceStatus='CSP online: escritura de caché no autorizada o no disponible'; blocked=true; return end
-    local found, size=pcall(function() return io.fileSize(path) end)
-    if found and type(size)=='number' and size>44 and (size-44)%2==0 then clips[id]={url=path,sec=(size-44)/48000}; return end
-    pending[id]=true; queue[#queue+1]={id=id,vid=vid,text=text,path=path}
-end
-local function pumpVoice()
-    while not blocked and inflight<2 and #queue>0 do
-        local job=table.remove(queue,1); inflight=inflight+1
-        local ok=pcall(function()
-            web.post('https://api.elevenlabs.io/v1/text-to-speech/'..job.vid..'?output_format=pcm_24000',
-                {['xi-api-key']=voiceConfig.key,['Content-Type']='application/json',Accept='application/octet-stream'},
-                JSON.stringify({text=job.text,model_id='eleven_multilingual_v2'}),function(err,res)
-                    inflight=math.max(0,inflight-1); pending[job.id]=nil
-                    local status=res and tonumber(res.status) or 0
-                    if err or status~=200 or type(res.body)~='string' or #res.body<2 or #res.body%2~=0 or #res.body>5000000 then
-                        failed[job.id]=true; voiceStatus='ElevenLabs: HTTP '..status..' (audio no disponible)'
-                        if status==401 or status==403 or status==429 then blocked=true end
-                        log(voiceStatus); return
-                    end
-                    local pcm=res.body
-                    local saved=pcall(function() io.save(job.path,waveHeader(#pcm)..pcm); assert(io.fileSize(job.path)==#pcm+44) end)
-                    if saved then clips[job.id]={url=job.path,sec=#pcm/48000}; voiceStatus='Preparando voces: '..#queue..' pendientes'
-                    else failed[job.id]=true; blocked=true; voiceStatus='CSP: escritura de audio no permitida'; log(voiceStatus) end
-                end)
-        end)
-        if not ok then inflight=math.max(0,inflight-1); pending[job.id]=nil; failed[job.id]=true; blocked=true; voiceStatus='CSP: solicitud HTTPS no disponible'; log(voiceStatus) end
-    end
-end
 local function nameText(g) return trim(g.name):sub(1,150)..'.' end
+local function hex(s) return (s:gsub('.',function(c) return string.format('%02x',c:byte()) end)) end
+local function clipURL(vid,text)
+    local base=tostring(voiceConfig.url or ''):gsub('/+$','')
+    if not base:match('^https://') or not voiceConfig.token or not vid or #text>500 then return nil end
+    return base..'/audio/'..voiceConfig.token..'/'..vid..'/'..hex(text)..'.mp3'
+end
+local function warm(vid,text)
+    local url=clipURL(vid,text)
+    if not url or warmed[url] or not web or type(web.get)~='function' then return end
+    warmed[url]=true
+    local ok=pcall(function() web.get(url,function(err,res)
+        local status=res and tonumber(res.status) or 0
+        if err or status~=200 then voiceStatus='Preparación HTTPS: HTTP '..status; log(voiceStatus) end
+    end) end)
+    if not ok then voiceStatus='Precarga web no disponible; se usa reproductor HTTPS'; log(voiceStatus) end
+end
+local function introText(title) return (voiceConfig.text or 'Bienvenidos a una nueva fecha.')..' '..trim(title)..'. La clasificación nos ha entregado la siguiente grilla de largada.' end
 local function prepareVoices(grid,title)
     local vid=(voiceConfig.voices or {})[voiceStore.voice]
     if not vid then return end
-    requestClip(vid,(voiceConfig.text or 'Bienvenidos a una nueva fecha.')..' '..trim(title)..'. La clasificación nos ha entregado la siguiente grilla de largada.')
-    for i,g in ipairs(grid) do if i<=40 and trim(g.name)~='' then requestClip(vid,rankText(i)..'.'); requestClip(vid,nameText(g)) end end
+    warm(vid,introText(title))
+    for i,g in ipairs(grid) do if i<=40 and trim(g.name)~='' then warm(vid,rankText(i)..'.'); warm(vid,nameText(g)) end end
 end
+local function pumpVoice() end
 local function stopVoice()
     if voicePlayer then pcall(function() voicePlayer:pause() end) end
     voicePlayer,voiceCue=nil,nil
 end
-local function playVoice(c,cue)
+local function playVoice(url,cue)
     if voiceCue==cue then return end
-    if not c then return end
     stopVoice(); voiceCue=cue
-    local ok=pcall(function()
-        voicePlayer=ui.MediaPlayer(); voicePlayer:setAutoPlay(false); voicePlayer:setSource(c.url)
+    if not url then voiceStatus='Falta VOICE_BASE_URL HTTPS'; log(voiceStatus); return end
+    local ok,err=pcall(function()
+        voicePlayer=ui.MediaPlayer(); voicePlayer:setAutoPlay(false); voicePlayer:setSource(url)
         voicePlayer:setVolume(math.max(0,math.min(1,tonumber(voiceStore.volume) or 0.85))); voicePlayer:play()
     end)
-    if not ok then voiceStatus='CSP: error al reproducir audio'; log(voiceStatus) end
+    voiceStatus=ok and ('Reproductor solicitado: '..cue) or ('Error de reproductor: '..cue)
+    log(voiceStatus)
 end
 local function getVoicePlan(grid,title,hasStand)
     local vid=(voiceConfig.voices or {})[voiceStore.voice]
-    if not vid or blocked or #grid==0 or #grid>40 then return nil end
-    local p={vid=vid,fly=22,slot=7,missing=0, introText=(voiceConfig.text or 'Bienvenidos a una nueva fecha.')..' '..trim(title)..'. La clasificación nos ha entregado la siguiente grilla de largada.'}
-    for i,g in ipairs(grid) do if not clips[clipId(vid,rankText(i)..'.')] or not clips[clipId(vid,nameText(g))] then p.missing=p.missing+1 end end
-    p.total=p.fly+3+math.max(1,#grid)*p.slot+4.5*math.ceil(math.max(1,#grid)/12)+(hasStand and 7 or 0)
+    if not vid or #grid==0 or #grid>40 or not clipURL(vid,introText(title)) then return nil end
+    local p={vid=vid,fly=16,slot=7,missing=0,introText=introText(title)}
+    p.total=p.fly+3+#grid*p.slot+4.5*math.ceil(#grid/12)+(hasStand and 7 or 0)
     return p
 end
 local function updateVoice(e,stage,t)
     local p=intro.voicePlan; if not p then return end
     if stage==1 then
-        if e<1 then playVoice(clips[clipId(p.vid,p.introText)],'bienvenida') elseif e>=p.fly-0.5 then stopVoice() end
+        if e<1 then playVoice(clipURL(p.vid,p.introText),'bienvenida') elseif e>=p.fly-0.5 then stopVoice() end
     elseif stage==2 then
         local ts=t*intro.grid-intro.trans
         if ts<0 then stopVoice(); return end
         local k=math.floor(ts/intro.slot)+1; local g=intro.gridList[k]
         if not g then stopVoice(); return end
         local offset=ts-(k-1)*intro.slot
-        local rank=clips[clipId(p.vid,rankText(k)..'.')]; local name=clips[clipId(p.vid,nameText(g))]
         if offset<2.2 then
-            if offset<0.7 or voiceCue=='puesto '..k then playVoice(rank,'puesto '..k) else stopVoice() end
+            if offset<0.7 or voiceCue=='puesto '..k then playVoice(clipURL(p.vid,rankText(k)..'.'),'puesto '..k) else stopVoice() end
         elseif offset<6.7 then
-            if offset<2.9 or voiceCue=='piloto '..k then playVoice(name,'piloto '..k) else stopVoice() end
+            if offset<2.9 or voiceCue=='piloto '..k then playVoice(clipURL(p.vid,nameText(g)),'piloto '..k) else stopVoice() end
         else stopVoice() end
     else stopVoice() end
 end
@@ -468,7 +433,7 @@ local function startIntro(remainingSeconds, isTest)
         log(voiceStatus); plan = nil
     end
     stopVoice(); intro.voicePlan = plan
-    if plan then voiceStatus = "Locución: nombres pendientes al iniciar: " .. plan.missing end
+    if plan then voiceStatus = "Locución HTTPS activa" else log("Locución no disponible o espera insuficiente: "..voiceStatus) end
     local avail = plan and plan.total or math.min(INTRO_DURATION, remainingSeconds - INTRO_END_MARGIN)
     if isTest and plan then remainingSeconds = avail + INTRO_END_MARGIN end
     if avail < 12 then
@@ -551,7 +516,7 @@ local introStartEvent = ac.OnlineEvent({
     if sim.raceSessionType ~= ac.SessionType.Race or intro.running or introCancelled then return end
     log("Arranque de intro pedido por " .. sender:driverName() .. " (" .. tostring(message.seconds) .. " s)")
     local r = remainingToStart()
-    if r > 12 then startIntro(r, false) end
+    if r > 22 and not intro.done then startIntro(r, false) end
 end, ac.SharedNamespace.ServerScript)
 
 -- Prueba para todos: primero reenvía título y tabla, y recién después dispara la intro de prueba
@@ -888,6 +853,7 @@ end
 local championshipActiveLogged = false
 
 local uptime, lastToggleAt = 0, -10
+local raceEnteredAt = -100
 local diagTimer = 0
 function script.update(dt)
     uptime = uptime + dt
@@ -913,6 +879,7 @@ function script.update(dt)
         resentThisRace = false
         timesResent = false
         intro.lastSessionType = stype
+        if stype == ac.SessionType.Race then raceEnteredAt=uptime end
         if intro.running and not intro.test then endIntro("cambió la sesión") end
     end
 
@@ -942,7 +909,7 @@ function script.update(dt)
             broadcastChampionship()          -- los que llegaron tarde reciben título y tabla
         end
         if store.active == 1 and not intro.running and not intro.done and not introCancelled
-            and rem > 0 and rem <= introStartSeconds then
+            and rem > 22 and rem <= introStartSeconds and uptime-raceEnteredAt>=3 then
             if not (sim.isReplayActive or sim.isInMainMenu) then
                 if armedAdmin then
                     -- avisa a todos (el eco no llega al que envía: arranca la suya directamente)
@@ -1428,7 +1395,7 @@ end
 local function drawAdminPanel()
     local ok, err = pcall(function()
         if ui_state.title == nil then loadUiState() end
-        ui.text("RUBDRISTUDIO | LOCUTOR V0.7 REAL GRID (selección local)")
+        ui.text("RUBDRISTUDIO | LOCUTOR V0.8 AUDIO HTTPS (selección local)")
         if ui.button("JUANCA") then voiceStore.voice="JUANCA" end
         ui.sameLine()
         if ui.button("EMA") then voiceStore.voice="EMA" end
@@ -1437,18 +1404,15 @@ local function drawAdminPanel()
         ui.text("Locutor: "..voiceStore.voice.." | "..voiceStatus)
         ui.text("Volumen (0 a 1):")
         voiceStore.volume=ui.inputText("##voiceVolume",tostring(voiceStore.volume))
-        if ui.button("Probar voz seleccionada") and not intro.running then
-            local p=getVoicePlan(buildGrid(true),ui_state.title,false); stopVoice()
-            if p then
-                requestClip(p.vid,p.introText); pumpVoice()
-                local c=clips[clipId(p.vid,p.introText)]
-                if c then playVoice(c,'prueba') else voiceStatus='Preparando audio; vuelva a pulsar cuando esté listo' end
-            end
-        end
+        if ui.button("Probar MP3 GitHub") and not intro.running then stopVoice(); playVoice(testURL,'prueba GitHub') end
         ui.sameLine()
+        if ui.button("Probar voz seleccionada") and not intro.running then
+            stopVoice(); local vid=(voiceConfig.voices or {})[voiceStore.voice]
+            playVoice(clipURL(vid,'Prueba de locución. Bienvenidos a M G E Server Argentina.'),'prueba voz')
+        end
         if ui.button("Detener voz") then stopVoice(); intro.voicePlan=nil end
         local gp=getVoicePlan(buildGrid(true),ui_state.title,#parseStandings(ui_state.standings)>0)
-        if gp then ui.text("Espera mínima: "..math.ceil(gp.total+INTRO_END_MARGIN+10).." s | Faltan "..gp.missing.." nombres") end
+        if gp then ui.text("Espera mínima recomendada: "..math.ceil(gp.total+INTRO_END_MARGIN+10).." s") end
         ui.text("Intro de campeonato (solo con la opción activada)")
         ui_state.active = ui.checkbox("Esta fecha es de CAMPEONATO (hacer la intro)", ui_state.active)
         ui.text("Título (arriba de la intro):")
@@ -1510,6 +1474,10 @@ ac.onOnlineWelcome(function(message, config)
         adminFlag = ui.OnlineExtraFlags.Admin
     end
     introStartSeconds = config:get("CHAMPIONSHIP", "INTRO_START_SECONDS", introStartSeconds)
+    local base=tostring(config:get("CHAMPIONSHIP", "VOICE_BASE_URL", "") or "")
+    if base:match('^https://') then voiceConfig.url=base end
+    voiceStatus=clipURL((voiceConfig.voices or {})[voiceStore.voice],'Prueba') and 'HTTPS configurado' or 'Falta URL HTTPS o configuración de voz'
+    log('RUBDRISTUDIO V0.8: '..voiceStatus)
 
     -- Valores iniciales desde Extra Options (solo si todavía no hay nada guardado)
     local cfgTitle = tostring(config:get("CHAMPIONSHIP", "TITLE", "") or "")
