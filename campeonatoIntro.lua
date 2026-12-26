@@ -332,6 +332,18 @@ local function endIntro(reason)
 end
 
 -- Segundos que faltan para la largada (con respaldo por si timeToSessionStart no viene informado)
+-- "Líder": el piloto conectado con menor índice. Reparte el aviso de arranque aunque el admin no haya tocado ningún botón
+local function isLeader()
+    local mine = car.index or 0
+    local lead = true
+    pcall(function()
+        for _, c in ac.iterateCars() do
+            if c.index < mine and c.isConnected then lead = false break end
+        end
+    end)
+    return lead
+end
+
 local function remainingToStart()
     local r = (sim.timeToSessionStart or 0) / 1000
     if r > 0 then return r end
@@ -424,7 +436,13 @@ local introStartEvent = ac.OnlineEvent({
     key = ac.StructItem.key("MGE Intro Start"),
     seconds = ac.StructItem.float(),
 }, function(sender, message)
-    if sim.raceSessionType ~= ac.SessionType.Race or intro.running or introCancelled then return end
+    if sim.raceSessionType ~= ac.SessionType.Race or intro.running or introCancelled then
+        if not intro.running then
+            log("Arranque pedido por " .. sender:driverName() .. " IGNORADO (sesión carrera=" .. tostring(sim.raceSessionType == ac.SessionType.Race) ..
+                ", cancelada=" .. tostring(introCancelled) .. ")")
+        end
+        return
+    end
     log("Arranque de intro pedido por " .. sender:driverName() .. " (" .. tostring(message.seconds) .. " s)")
     local r = remainingToStart()
     if r > 12 then startIntro(r, false) else startIntro(message.seconds, true) end
@@ -805,16 +823,22 @@ function script.update(dt)
                 queueSend(1 + (car.index or 0) * 0.35, function() qualiTimeEvent({ timeMs = mine }) end, true)
             end
         end
-        if armedAdmin and not resentThisRace and rem > 20 and rem <= introStartSeconds + 8 then
+        if armedAdmin and not resentThisRace and rem > 20 and rem <= introStartSeconds + 22 then
             resentThisRace = true
             broadcastChampionship()          -- los que llegaron tarde reciben título y tabla
         end
         if store.active == 1 and not intro.running and not intro.done and not introCancelled
             and rem > 0 and rem <= introStartSeconds then
             if not (sim.isReplayActive or sim.isInMainMenu) then
-                if armedAdmin then
+                if armedAdmin or isLeader() then
                     -- avisa a todos (el eco no llega al que envía: arranca la suya directamente)
-                    pcall(function() introStartEvent({ seconds = rem }) end)
+                    -- se manda 3 veces espaciadas: con 12 pilotos algún evento se puede perder
+                    for k = 0, 2 do
+                        queueSend(k * 1.5, function()
+                            if not introCancelled then pcall(function() introStartEvent({ seconds = remainingToStart() }) end) end
+                        end, true)
+                    end
+                    log("Aviso de arranque enviado a todos (3 veces) como " .. (armedAdmin and "admin" or "líder"))
                 end
                 startIntro(rem, false)
             end
