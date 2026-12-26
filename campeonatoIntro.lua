@@ -358,17 +358,17 @@ local function startIntro(remainingSeconds, isTest)
     intro.startRem = remainingSeconds
     intro.testT = 0
     intro.total = avail
-    intro.fly = math.max(13, avail * 0.32)
+    intro.fly = math.min(7.5, avail * 0.25)             -- recorrido + vista aérea: rápidos (el protagonismo es la grilla y los puntos)
     intro.gridList = buildGrid()
     local n = #intro.gridList
-    local trans = 3.0                                  -- descenso desde el mapa hasta el primer auto
+    local trans = 1.8                                  -- descenso desde el mapa hasta el primer auto
     intro.standRows = parseStandings(store.standings)
     local hasStand = #intro.standRows > 0              -- sin pilotos cargados no hay tabla de campeonato
-    local tableMin = hasStand and (avail * 0.15) or 0
+    local tableMin = hasStand and (avail * 0.22) or 0
     local gridMax = avail - intro.fly - tableMin
     if n > 0 then
-        local summary = 4.5 * math.ceil(n / SUMMARY_PER_PAGE)   -- paneles con la grilla completa al final (uno por página)
-        local slot = math.min(3.6, (gridMax - trans - summary) / n)
+        local summary = 5.5 * math.ceil(n / SUMMARY_PER_PAGE)   -- paneles con la grilla completa al final (uno por página)
+        local slot = math.min(4.2, (gridMax - trans - summary) / n)
         intro.slot = math.max(0.6, slot)
         intro.trans = trans
         intro.summary = summary
@@ -491,8 +491,8 @@ samplePath = function()
     intro.path = { pts = pts, center = vec3(cx, cy, cz), radius = R }
 end
 
-OVERVIEW_HOLD = 3.2    -- segundos finales con el circuito completo a la vista
-PULL_BACK = 2.2        -- segundos que tarda la cámara en alejarse hasta la vista cenital
+OVERVIEW_HOLD = 1.3    -- segundos finales con el circuito completo a la vista
+PULL_BACK = 1.4        -- segundos que tarda la cámara en alejarse hasta la vista cenital
 local OVERVIEW_FOV = 50
 local FLY_FOV = 78
 
@@ -527,7 +527,7 @@ local function updateCameraFly(t, dt)
     if not intro.path then return end
     local okAll, err = pcall(function()
         local drawT = t * intro.fly
-        local tracePhase = math.max(4, intro.fly - OVERVIEW_HOLD - PULL_BACK)
+        local tracePhase = math.max(3, intro.fly - OVERVIEW_HOLD - PULL_BACK)
         if drawT < tracePhase then
             intro.driving = true
             local lin = clamp01(drawT / tracePhase)
